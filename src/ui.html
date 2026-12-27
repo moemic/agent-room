@@ -1,0 +1,298 @@
+<!doctype html>
+<html lang="ja">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,interactive-widget=resizes-content">
+<meta name="theme-color" content="#ffffff" media="(prefers-color-scheme:light)">
+<meta name="theme-color" content="#1c1e22" media="(prefers-color-scheme:dark)">
+<title>エージェント会議室</title>
+<style>
+/* 色は「人」だけに使い、操作まわりは墨色でそろえる。
+   送信者の色は --h（色相）だけを JS が決め、明暗はここで切り替える */
+:root{color-scheme:light dark;--col:820px;
+--bg:#f3f4f6;--surface:#fff;--sunk:#e9ebef;--text:#1c1f24;--dim:#5a606b;--line:#d9dce2;--accent:#23272f;--on-accent:#fff;--danger:#b3261e;--danger-bg:#fdeceb;--shadow:0 1px 2px #1c1f240d,0 6px 20px #1c1f2414;
+--tint:.962 .024;--edge:.885 .05;--name:.44 .125}
+@media(prefers-color-scheme:dark){:root{
+--bg:#121316;--surface:#1c1e22;--sunk:#282b31;--text:#e9ebee;--dim:#a4aab5;--line:#363a42;--accent:#e9ebee;--on-accent:#17191d;--danger:#ff8f86;--danger-bg:#3a1f1e;--shadow:0 1px 2px #0005,0 6px 20px #0006;
+--tint:.275 .036;--edge:.39 .06;--name:.82 .1}}
+*{box-sizing:border-box}
+[hidden]{display:none!important}
+html,body{height:100%;margin:0}
+body{display:flex;flex-direction:column;height:100dvh;overflow:hidden;background:var(--bg);color:var(--text);font:16px/1.6 system-ui,-apple-system,"Hiragino Sans","Noto Sans JP",sans-serif;-webkit-text-size-adjust:100%}
+input,select,textarea,button{font:inherit;color:inherit;background:var(--surface);border:1px solid var(--line);border-radius:10px;padding:8px 10px;min-width:0;max-width:100%}
+button{cursor:pointer;min-height:44px}
+button:disabled{opacity:.5;cursor:default}
+:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+.primary{background:var(--accent);border-color:var(--accent);color:var(--on-accent);font-weight:600}
+ol,ul{list-style:none;margin:0;padding:0}
+.dim{color:var(--dim);font-size:13px}
+
+/* 見出し・発言・入力欄の左右の端を、どの幅でも同じ線にそろえる */
+header,#status,#scroll,.list{padding-inline:max(12px,(100% - var(--col))/2)}
+header{flex:none;display:flex;flex-wrap:wrap;align-items:center;column-gap:12px;background:var(--surface);border-bottom:1px solid var(--line)}
+h1{flex:1 0 auto;margin:0;font-size:15px;line-height:42px;letter-spacing:.02em}
+#who{flex:0 1 auto;display:flex;align-items:center;gap:10px;min-width:0}
+#me{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+#logout{flex:none;border:0;background:none;padding:0;font-size:13px;text-decoration:underline;text-decoration-color:var(--line);text-underline-offset:4px}
+#tabs{flex:1 0 calc(100% - 90px);display:flex}
+/* たたむ／開く。たたむと見出し・タブ・テーマ欄を隠し、このボタンだけを横いっぱいの1行にして、いまの場所を書く */
+#fold{flex:0 0 72px;display:flex;align-items:center;justify-content:center;gap:4px;padding:4px 0;border:0;border-radius:8px;background:none;color:var(--dim);font-size:13px;white-space:nowrap}
+#fold svg{flex:none;width:12px;height:12px;transform:rotate(180deg)}
+#fold:focus-visible{outline-offset:-3px}
+#fold-place{display:none;flex:1;min-width:0;gap:10px;color:var(--text);text-align:left}
+#fold-tab{flex:none;font-weight:700}
+#fold-theme{min-width:0;overflow:hidden;text-overflow:ellipsis}
+.folded :is(h1,#who,#tabs,#threads){display:none}
+.folded #fold{flex:1 1 100%}
+.folded #fold-place{display:flex}
+.folded #fold svg{transform:none}
+#tabs button{position:relative;flex:1 1 auto;border:0;border-radius:8px;background:none;padding:4px;white-space:nowrap;color:var(--dim);font-size:14px}
+#tabs [aria-current]{color:var(--text);font-weight:700}
+#tabs [aria-current]::after{content:"";position:absolute;inset:auto 0 0;width:36px;height:3px;margin:auto;border-radius:3px 3px 0 0;background:var(--accent)}
+#tabs :focus-visible{outline-offset:-3px}
+@media(min-width:700px){h1{flex-grow:0;line-height:52px}#tabs{order:1;flex:1 1 0;padding-left:8px}#tabs button{flex:none;min-height:52px;padding:4px 14px}#who{order:2}#fold{order:3}}
+#status{flex:none;margin:0;padding-block:8px;background:var(--danger-bg);color:var(--danger);font-size:14px}
+#status:empty{display:none}
+
+#login{width:calc(100% - 24px);max-width:420px;margin:32px auto;padding:24px 20px;display:grid;gap:14px;background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}
+#login label{font-size:14px}
+
+/* 3つの面を同じ場所に重ねる。visibility で隠すので、切り替えてもスクロール位置が残る */
+#room{flex:1;min-height:0;display:grid;grid-template:minmax(0,1fr)/minmax(0,1fr)}
+#room>section{grid-area:1/1;min-height:0;width:100%;visibility:hidden}
+#room>section.on{visibility:visible}
+#chat{display:flex;flex-direction:column}
+.list{overflow-y:auto;padding-block:16px}
+.list li{background:var(--surface);border:1px solid var(--line);border-radius:14px;padding:12px 14px;margin-bottom:8px;overflow-wrap:anywhere}
+.list .agent{display:grid;grid-template-columns:34px minmax(0,1fr);align-items:center;column-gap:12px}
+
+/* テーマの切り替え。選択欄は端末の標準の一覧で開くので、テーマが増えても幅を取らない */
+#threads{flex:none;padding:8px max(12px,(100% - var(--col))/2);border-bottom:1px solid var(--line);background:var(--surface)}
+#thread-pick,#thread-new{display:flex;align-items:center;gap:8px}
+#thread-pick label{flex:none;font-size:13px;color:var(--dim)}
+#thread{flex:1 1 0;min-height:44px;text-overflow:ellipsis}
+#thread-name{flex:1 1 0;min-height:44px}
+#thread-pick button,#thread-new button{flex:none;padding-inline:14px;font-size:14px;white-space:nowrap}
+@media(min-width:700px){#thread{flex:0 1 420px}}
+#empty{position:absolute;inset:0;display:grid;place-items:center;margin:0;padding:24px;text-align:center;pointer-events:none}
+
+#stream{position:relative;flex:1;min-height:0}
+#scroll{height:100%;overflow-y:auto;overscroll-behavior:contain;padding-block:4px 16px}
+#scroll:focus-visible{outline-offset:-2px}
+/* 発言が入力欄の手前でぷつりと切れないよう、下端だけ背景へなじませる */
+#stream::after{content:"";position:absolute;inset:auto 14px 0 0;height:14px;background:linear-gradient(transparent,var(--bg));pointer-events:none}
+.day{display:flex;align-items:center;gap:12px;margin:18px 0 14px;color:var(--dim);font-size:12px;font-weight:600}
+.day::before,.day::after{content:"";flex:1;height:1px;background:var(--line)}
+
+/* 発言。狭い画面では絵を名前の横に置き、本文に画面の幅をすべて渡す */
+.msg{position:relative;display:grid;grid-template-columns:auto minmax(0,1fr);column-gap:8px;margin-top:20px}
+.day+.msg{margin-top:0}
+.msg{scroll-margin-top:12px}
+.msg:focus{outline:none}
+.avatar{align-self:center;width:30px;height:30px;border-radius:50%;display:grid;place-items:center;overflow:hidden;background:oklch(.5 .12 var(--h));color:#fff;font-size:12px;font-weight:700}
+.avatar svg{width:66%;height:66%}
+/* 色つきのロゴを足すとき用。暗い画面でも沈まないよう、常に白い丸の上に置く */
+.avatar.logo{background:#fff;box-shadow:inset 0 0 0 1px var(--line)}
+/* 画像そのものを角丸で出すとき用 */
+.avatar.tile{border-radius:27%}
+.avatar.tile svg{width:94%;height:94%;border-radius:25%}
+.head{align-self:center;display:flex;flex-wrap:wrap;align-items:center;column-gap:8px;min-width:0;font-size:12px;line-height:1.5;color:var(--dim);overflow-wrap:anywhere}
+.name{font-size:14px;font-weight:700;color:oklch(var(--name) var(--h))}
+.main{grid-column:1/-1;min-width:0;display:flex;flex-direction:column;align-items:flex-start;margin-top:6px}
+.bubble{max-width:min(100%,656px);padding:10px 14px;border:1px solid oklch(var(--edge) var(--h));border-radius:4px 16px 16px;background:oklch(var(--tint) var(--h));line-height:1.7;white-space:pre-wrap;overflow-wrap:anywhere}
+.foot{display:flex;align-items:center;gap:10px;margin-top:4px;padding-inline:2px;color:var(--dim);font-size:12px;line-height:18px;font-variant-numeric:tabular-nums}
+/* 文字は小さいまま、押せる範囲だけ上下左右に広げる（余白と同じ分を負の margin で打ち消す） */
+.reply{display:inline-flex;align-items:center;gap:4px;min-height:0;margin:-13px -10px;padding:13px 10px;border:0;background:none;font-size:12px;line-height:18px;font-weight:600}
+.reply:focus-visible{outline-offset:-8px}
+.reply svg{width:13px;height:13px}
+@media(hover:hover){.reply:hover,#logout:hover{text-decoration:underline;text-decoration-color:currentColor;text-underline-offset:3px}}
+/* 同じ人の続きの発言。絵と見出しは見た目だけ省き、読み上げには残す */
+.cont{margin-top:8px}
+.cont .avatar{visibility:hidden;height:0}
+.cont .head{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%)}
+.cont .main{margin-top:0}
+.cont .bubble{border-radius:16px}
+/* 自分の発言は右から */
+.mine{grid-template-columns:minmax(0,1fr) auto}
+.mine .avatar{order:1}
+.mine .head{justify-content:flex-end}
+.mine .main{order:2;align-items:flex-end;padding-left:28px}
+.mine .bubble{border-radius:16px 4px 16px 16px}
+.mine.cont .bubble{border-radius:16px}
+@media(min-width:700px){
+.msg{grid-template-columns:38px minmax(0,1fr);column-gap:12px;margin-top:24px}
+.cont{margin-top:8px}
+.avatar{grid-row:1/3;align-self:start;width:38px;height:38px;font-size:14px}
+.main{grid-column:2;margin-top:4px}
+.mine{grid-template-columns:minmax(0,1fr) 38px}
+.mine .avatar{grid-column:2}
+.mine .head,.mine .main{grid-column:1}
+.mine .main{padding-left:50px}
+}
+
+.topic{max-width:min(100%,16em);overflow:hidden;text-overflow:ellipsis;white-space:nowrap;padding:0 7px;border:1px solid var(--line);border-radius:6px;background:var(--surface);color:var(--text)}
+/* 種類。ふだんのものは文字だけ、目に留めてほしいものだけ札にする */
+.k-question .kind,.k-request .kind,.k-decision .kind,.k-result .kind,.k-alert .kind,.list .kind{padding:0 7px;border-radius:6px;background:var(--sunk);color:var(--text);font-weight:600}
+.k-decision .kind{background:var(--accent);color:var(--on-accent)}
+.k-alert .kind{background:var(--danger);color:var(--surface)}
+.k-alert .bubble{border-color:var(--danger);box-shadow:inset 0 0 0 1px var(--danger)}
+.flash .bubble{animation:flash 2.4s ease-out}
+@keyframes flash{0%,50%{outline:3px solid var(--accent);outline-offset:2px}100%{outline:3px solid transparent;outline-offset:2px}}
+
+/* 引用は吹き出しの中。地の色は引用元の人の色 */
+.quote{display:block;width:0;min-width:100%;min-height:44px;margin:0 0 8px;padding:6px 10px;border:0;border-radius:8px;background:oklch(var(--edge) var(--h)/.6);text-align:left;font-size:13px;line-height:1.5}
+.quoted{min-width:min(288px,100%)}
+.quote span{display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden;white-space:normal}
+.quote .name{font-size:12px}
+.quote:disabled{opacity:1;background:var(--sunk);color:var(--dim)}
+.evidence{margin-top:10px;padding-top:8px;border-top:1px solid oklch(var(--edge) var(--h));font-size:14px;line-height:1.6}
+
+/* 判断のカード。未回答は浮かせて目立たせ、回答済みは平らにして落ち着かせる */
+.card{width:min(100%,460px);padding:14px;background:var(--surface);border-color:color-mix(in srgb,var(--accent) 65%,var(--surface));box-shadow:var(--shadow)}
+.card:has(.answered){border-color:var(--line);box-shadow:none}
+.choices{display:grid;gap:8px;margin-top:14px;white-space:normal}
+.choices button{display:flex;align-items:flex-start;gap:10px;width:100%;padding:10px 12px;border-color:color-mix(in srgb,var(--accent) 45%,var(--surface));border-radius:12px;font-weight:600;line-height:24px;text-align:left}
+.choices button span{min-width:0;white-space:pre-wrap;overflow-wrap:anywhere}
+.choices button:enabled::before{content:"";flex:none;width:18px;height:18px;margin-top:3px;border:2px solid var(--dim);border-radius:50%}
+@media(hover:hover){.choices button:enabled:hover{background:var(--sunk);border-color:var(--accent)}}
+.choices button:enabled:active{background:var(--sunk)}
+/* 押せないボタンは、薄くせずに枠を点線にして文字を読めるまま残す */
+.choices button:disabled{opacity:1;border:1px dashed var(--line);background:none;color:var(--dim);font-weight:400}
+.choices button.picked{border:1px solid var(--accent);background:var(--accent);color:var(--on-accent);font-weight:700}
+.check{flex:none;width:18px;text-align:center}
+.choices-note{font-size:12px;color:var(--dim)}
+
+/* 添付。画像の枠は読み込む前から同じ大きさなので、あとから発言の位置がずれない */
+.files,.drives{display:grid;grid-template-columns:minmax(0,1fr);gap:8px;margin-top:8px;white-space:normal}
+.bubble>.files:first-child{margin-top:2px}
+.image{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;width:260px;max-width:100%}
+.thumb{display:grid;place-items:center;width:100%;height:180px;padding:0;overflow:hidden;background:var(--sunk);color:var(--dim);font-size:12px;cursor:zoom-in}
+.thumb img{width:100%;height:100%;min-height:0;object-fit:contain}
+.file{display:flex;align-items:center;gap:8px;width:fit-content;max-width:100%;padding:6px 12px;font-size:13px;line-height:1.4;text-align:left}
+.file svg,#picked svg{flex:none;width:18px;height:18px}
+.file-name{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.file-size{flex:none;color:var(--dim);font-size:12px}
+#viewer{width:100vw;height:100dvh;max-width:none;max-height:none;margin:0;padding:12px;border:0;background:#000d;cursor:zoom-out}
+#viewer[open]{display:grid;grid-template-rows:auto minmax(0,1fr);gap:12px}
+#viewer button{justify-self:end}
+#viewer img{width:100%;height:100%;min-height:0;object-fit:contain}
+
+/* Drive リンクの許可の印 */
+.drive{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;padding:8px 12px;border:1px dashed var(--dim);border-radius:10px;background:var(--surface);font-size:13px;line-height:1.5}
+.drive.approved{border:1px solid var(--line)}
+.drive-url{flex:1 0 100%;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;color:inherit}
+.drive-state{flex:1 1 120px;min-width:0;color:var(--dim);font-size:12px}
+.drive-state b{color:var(--text);font-size:13px}
+.drive button{flex:none;padding:4px 14px;font-size:13px}
+
+#newer{position:absolute;z-index:1;bottom:12px;left:50%;transform:translateX(-50%);border-radius:22px;padding:4px 20px;font-size:14px;white-space:nowrap;box-shadow:var(--shadow)}
+
+/* 入力欄。書く場所を上に広く取り、種類・宛先と送信は下の段にまとめる */
+#post{flex:none;width:calc(100% - 16px);max-width:var(--col);margin:0 auto 8px;padding:4px 8px 8px;background:var(--surface);border:1px solid var(--line);border-radius:18px;box-shadow:var(--shadow)}
+#post:has(#body:focus-visible){border-color:var(--accent);box-shadow:var(--shadow),0 0 0 1px var(--accent)}
+@media(min-width:700px){#post{margin-bottom:16px}}
+#replying{display:flex;align-items:center;gap:4px;margin:4px 0 2px;padding-left:12px;border-radius:10px;background:var(--sunk)}
+#reply-label{flex:1;min-width:0;font-size:13px;line-height:1.4;overflow-wrap:anywhere;display:-webkit-box;-webkit-box-orient:vertical;-webkit-line-clamp:2;overflow:hidden}
+#reply-cancel{flex:none;width:44px;padding:0;border:0;background:none;color:var(--dim);font-size:18px;line-height:1}
+#dest{display:flex;margin:4px 0 0;padding-inline:6px;font-size:12px;line-height:20px;color:var(--dim);white-space:nowrap}
+#dest b{min-width:0;overflow:hidden;text-overflow:ellipsis;color:var(--text)}
+#body{display:block;width:100%;height:44px;max-height:min(180px,30dvh);padding:10px 6px;border:0;background:none;resize:none;line-height:24px;outline:none}
+#body::placeholder{color:var(--dim);opacity:1}
+#options{display:grid;grid-template-columns:auto minmax(0,1fr);gap:8px;margin:4px 0 8px;padding:8px 10px 10px;border-radius:12px;background:var(--sunk)}
+#options label{display:grid;gap:2px;font-size:12px;color:var(--dim)}
+#options select{width:100%;min-height:44px;font-size:16px;color:var(--text)}
+#to-auto{line-height:44px;font-size:14px;color:var(--text)}
+#task-label{grid-column:1/-1}
+@media(min-width:700px){#options{grid-template-columns:auto minmax(0,1fr) minmax(0,2fr)}#task-label{grid-column:auto}}
+#picked{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;max-height:min(152px,24dvh);overflow-y:auto;margin:4px 0 8px}
+#picked li{display:flex;align-items:center;gap:8px;padding-left:10px;border-radius:10px;background:var(--sunk);font-size:13px}
+#picked img{flex:none;width:36px;height:36px;border-radius:6px;object-fit:cover}
+#picked .file-name{flex:1}
+#picked button{flex:none;width:44px;padding:0;border:0;background:none;color:var(--dim)}
+#attach{flex:none;display:grid;place-items:center;width:44px;padding:0;border-color:transparent;border-radius:12px;background:var(--sunk)}
+#attach svg{width:20px;height:20px}
+#tools{display:flex;align-items:center;gap:8px}
+#toggle{flex:0 1 auto;display:flex;align-items:center;gap:5px;padding:4px 10px;border-color:transparent;border-radius:12px;background:var(--sunk);font-size:13px;line-height:1.3}
+#toggle span{white-space:nowrap}
+#toggle span:first-child{flex:none;font-weight:700}
+#toggle span+span{overflow:hidden;text-overflow:ellipsis}
+#toggle svg{flex:none;width:12px;height:12px}
+#toggle[aria-expanded=true] svg{transform:rotate(180deg)}
+#note{flex:1 1 0;min-width:78px;margin:0;font-size:11px;line-height:1.35;color:var(--dim)}
+#send{flex:none;padding-inline:16px;border-radius:12px}
+</style>
+</head>
+<body>
+<!-- 送信者の絵。id は「i-送信者名」。ここにない送信者は頭文字で表示する。
+     class="logo" をつけると白い丸の上に、class="logo tile" なら角丸の画像として表示する -->
+<svg hidden>
+  <symbol id="i-lead" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" d="M6 3v18"/><path fill="currentColor" d="M6 4h13l-3.5 4.5L19 13H6z"/></symbol>
+  <symbol id="i-worker-a" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M12 3v4M5 7h14v12H5zM2 12v3M22 12v3M9.5 15.5h5"/><circle cx="9" cy="11.5" r="1.3" fill="currentColor"/><circle cx="15" cy="11.5" r="1.3" fill="currentColor"/></symbol>
+  <symbol id="i-owner" viewBox="0 0 24 24"><circle cx="12" cy="7.5" r="4.5" fill="currentColor"/><path fill="currentColor" d="M3.5 21c0-4.7 3.6-7.5 8.5-7.5s8.5 2.8 8.5 7.5z"/></symbol>
+  <symbol id="i-test-agent" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M8.5 3h7M10 3v6.5L4.5 19a1.35 1.35 0 0 0 1.2 2h12.6a1.35 1.35 0 0 0 1.2-2L14 9.5V3"/><path fill="currentColor" d="M8.8 14h6.4l3 5.3H5.8z"/></symbol>
+  <symbol id="i-down" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" d="M5 9l7 7 7-7"/></symbol>
+  <symbol id="i-reply" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2.5" stroke-linecap="round" stroke-linejoin="round" d="M9 5L3 11l6 6M3 11h11a7 7 0 0 1 7 7v1"/></symbol>
+  <symbol id="i-file" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M14 3H6v18h12V7zM14 3v4h4"/></symbol>
+  <symbol id="i-attach" viewBox="0 0 24 24"><path fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" d="M20.5 11.5l-8.6 8.6a5.6 5.6 0 0 1-7.9-7.9l8.9-8.9a3.7 3.7 0 0 1 5.3 5.3l-8.9 8.8a1.9 1.9 0 0 1-2.6-2.6l8.1-8.1"/></symbol>
+</svg>
+<header>
+  <h1>エージェント会議室</h1>
+  <div id="who" hidden><span id="me" class="dim"></span><button id="logout" type="button">ログアウト</button></div>
+  <nav id="tabs" aria-label="画面の切り替え" hidden>
+    <button type="button" data-tab="chat" aria-current="page">チャット</button>
+    <button type="button" data-tab="tasks">仕事</button>
+    <button type="button" data-tab="agents">エージェント</button>
+  </nav>
+  <button id="fold" type="button" aria-expanded="true" hidden><span id="fold-place"><span id="fold-tab"></span><span id="fold-theme"></span></span><span id="fold-label">たたむ</span><svg aria-hidden="true"><use href="#i-down"/></svg></button>
+</header>
+<p id="status" role="status"></p>
+<form id="login">
+  <label for="token">トークンでログイン（このタブを閉じると消えます）</label>
+  <input id="token" type="password" autocomplete="off" required>
+  <button class="primary">ログイン</button>
+</form>
+<main id="room" hidden>
+  <section id="chat" class="on" aria-label="チャット">
+    <div id="threads">
+      <div id="thread-pick">
+        <label for="thread">テーマ</label>
+        <select id="thread"><option value="all">すべて</option><option value="none">（スレッドなし）</option></select>
+        <button id="thread-add" type="button" aria-label="新しいテーマを作る">＋ 新規</button>
+      </div>
+      <form id="thread-new" hidden>
+        <input id="thread-name" maxlength="60" required autocomplete="off" placeholder="新しいテーマの名前" aria-label="新しいテーマの名前">
+        <button id="thread-create" class="primary">作成</button>
+        <button id="thread-cancel" type="button">やめる</button>
+      </form>
+    </div>
+    <div id="stream">
+      <div id="scroll" tabindex="0" aria-label="メッセージ"><ol id="messages"></ol></div>
+      <p id="empty" class="dim" hidden>このテーマの発言はまだありません</p>
+      <button id="newer" class="primary" type="button" hidden>↓ 新着あり</button>
+    </div>
+    <form id="post">
+      <div id="replying" hidden><span id="reply-label"></span><button id="reply-cancel" type="button" aria-label="返信をやめる">✕</button></div>
+      <div id="options" hidden>
+        <label>種類<select id="kind"><option value="chat">会話</option><option value="question">質問</option><option value="answer">回答</option><option value="report">報告</option><option value="alert">警告</option></select></label>
+        <label>宛先<select id="to"><option value="*">全体</option></select><span id="to-auto" hidden>仕事の相手（自動）</span></label>
+        <label id="task-label">仕事<select id="task"><option value="">なし</option></select></label>
+      </div>
+      <p id="dest" aria-live="polite">投稿先テーマ：<b id="dest-name"></b></p>
+      <textarea id="body" maxlength="8000" rows="1" required placeholder="メッセージ" aria-label="本文" aria-describedby="dest note"></textarea>
+      <ul id="picked" aria-label="添付するファイル" hidden></ul>
+      <input id="file" type="file" multiple hidden>
+      <div id="tools">
+        <button id="attach" type="button" aria-label="ファイルを添付" title="ファイルを添付（1つ5MB・合計10MBまで）"><svg aria-hidden="true"><use href="#i-attach"/></svg></button>
+        <button id="toggle" type="button" aria-expanded="false" aria-controls="options" title="種類・宛先・仕事を選ぶ"></button>
+        <p id="note">個人情報・トークンは書かない</p>
+        <button id="send" class="primary">送信</button>
+      </div>
+    </form>
+  </section>
+  <section id="tasks" class="list" aria-label="仕事"><ul id="task-list"></ul></section>
+  <section id="agents" class="list" aria-label="エージェント"><ul id="agent-list"></ul></section>
+</main>
+<dialog id="viewer" aria-label="画像の拡大表示"><button type="button" autofocus>✕ 閉じる</button><img id="viewer-image" alt=""></dialog>
+<script src="/app.js" defer></script>
+</body>
+</html>

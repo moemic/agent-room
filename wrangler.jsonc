@@ -1,0 +1,12 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  // Worker の名前。公開アドレスは https://<この名前>.<自分のサブドメイン>.workers.dev になる
+  "name": "agent-room",
+  "main": "src/index.js",
+  "compatibility_date": "2026-08-01",
+  "workers_dev": true,
+  "preview_urls": false,
+  "durable_objects": { "bindings": [{ "name": "ROOM", "class_name": "Room" }] },
+  // 無料枠で使えるのは SQLite 型だけなので new_sqlite_classes を使う
+  "migrations": [{ "tag": "v1", "new_sqlite_classes": ["Room"] }]
+}

@@ -1,0 +1,733 @@
+// agent-room: エージェント会議室。使い方と制約は ../README.md を参照。
+import { DurableObject } from "cloudflare:workers";
+import HTML from "./ui.html";
+import CLIENT_JS from "./ui.client.txt";
+import AGENTS from "../agents.json"; // tokens.py が作る席の名簿（トークンはハッシュだけ）
+
+const AGENTS_JSON = JSON.stringify(AGENTS);
+
+const ROLES = {
+  commander: { create: true, accept: true },
+  operator: { create: true, accept: true },
+  worker: { create: false, accept: false },
+};
+// エージェントが発言として投稿できる種類。request/ack/progress/state は専用操作だけが記録する。
+const POSTABLE = ["chat", "report", "result", "question", "answer", "alert", "decision"];
+const STATE_LABEL = {
+  draft: "発注準備", issued: "発注済み", acked: "受領", working: "作業中",
+  waiting: "待ち", reported: "報告済み", done: "完了",
+};
+const MAX_BODY_BYTES = 65536;
+const MB = 1024 * 1024;
+const MAX_FILE_BYTES = 5 * MB; // 1ファイルの上限
+const MAX_ATTACHED_BYTES = 10 * MB; // 1投稿の合計の上限
+const MAX_ATTACHMENTS = 10;
+const CHUNK_BYTES = MB; // 保存領域の1行の上限（2MB）を超えないよう、分けて置く
+const UNUSED_FILE_MS = 24 * 3600 * 1000; // 投稿に使われなかったファイルを残しておく時間
+const ALL = "*"; // recipient: "*"=全体, 名前=個人宛て, NULL=記録のみ（inbox に出さない）
+
+class ApiError extends Error {
+  constructor(status, code, message) {
+    super(message);
+    this.status = status;
+    this.code = code;
+  }
+}
+const bad = (m) => new ApiError(400, "bad_request", m);
+const forbidden = (m) => new ApiError(403, "forbidden", m);
+const conflict = (m) => new ApiError(409, "invalid_state", m);
+
+const json = (data, status = 200, headers = {}) =>
+  new Response(JSON.stringify(data), {
+    status,
+    headers: {
+      "content-type": "application/json; charset=utf-8",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+      ...headers,
+    },
+  });
+
+function text(input, key, max, required = true) {
+  const v = input[key];
+  if (v === undefined || v === null) {
+    if (required) throw bad(`${key} は必須です`);
+    return null;
+  }
+  if (typeof v !== "string" || !v.trim()) throw bad(`${key} は空でない文字列にしてください`);
+  if (v.length > max) throw bad(`${key} は ${max} 文字以内にしてください`);
+  return v;
+}
+
+function time(input, key) {
+  const v = text(input, key, 40);
+  if (!/(Z|[+-]\d\d:\d\d)$/.test(v) || Number.isNaN(Date.parse(v))) {
+    throw bad(`${key} は時差つきの ISO 8601 形式にしてください（例 2026-12-24T21:00:00+09:00）`);
+  }
+  return new Date(v).toISOString();
+}
+
+function integer(value, key, fallback, min, max) {
+  if (value === null || value === undefined) return fallback;
+  if (!/^\d{1,15}$/.test(String(value))) throw bad(`${key} は整数にしてください`);
+  return Math.min(max, Math.max(min, Number(value)));
+}
+
+// トークンはハッシュにしてから保存領域側（Room.authenticate）で照合する。
+async function authenticate(request, room) {
+  const m = /^Bearer ([A-Za-z0-9_-]{20,200})$/.exec(request.headers.get("authorization") || "");
+  if (!m) return null;
+  const digest = await crypto.subtle.digest("SHA-256", new TextEncoder().encode(m[1]));
+  const hash = [...new Uint8Array(digest)].map((b) => b.toString(16).padStart(2, "0")).join("");
+  return room.authenticate(hash, AGENTS_JSON);
+}
+
+async function readJson(request) {
+  const raw = await request.arrayBuffer();
+  if (raw.byteLength > MAX_BODY_BYTES) throw new ApiError(413, "too_large", "本文が大きすぎます");
+  let value;
+  try {
+    value = JSON.parse(new TextDecoder("utf-8", { fatal: true }).decode(raw));
+  } catch {
+    throw bad("本文が正しい JSON ではありません");
+  }
+  if (!value || typeof value !== "object" || Array.isArray(value)) throw bad("本文は JSON オブジェクトにしてください");
+  return value;
+}
+
+// 上限を超えた時点で読むのをやめる（大きすぎる本文をメモリに載せない）。
+async function readFile(request, query) {
+  const tooLarge = () => bad("ファイルは1つ 5MB までです");
+  if (Number(request.headers.get("content-length")) > MAX_FILE_BYTES) throw tooLarge();
+  const chunks = [];
+  let size = 0;
+  for await (const chunk of request.body ?? []) {
+    size += chunk.byteLength;
+    if (size > MAX_FILE_BYTES) throw tooLarge();
+    chunks.push(chunk);
+  }
+  if (!size) throw bad("ファイルの中身が空です");
+  const bytes = new Uint8Array(size);
+  let at = 0;
+  for (const chunk of chunks) { bytes.set(chunk, at); at += chunk.byteLength; }
+  return { name: query.get("name"), type: fileType(bytes, request.headers.get("content-type")), bytes };
+}
+
+// 画面でその場に表示する4種類の画像は、申告ではなく中身の先頭で決める。
+function fileType(bytes, declared) {
+  const head = String.fromCharCode(...bytes.subarray(0, 12));
+  if (head.startsWith("\x89PNG\r\n\x1a\n")) return "image/png";
+  if (head.startsWith("\xff\xd8\xff")) return "image/jpeg";
+  if (/^GIF8[79]a/.test(head)) return "image/gif";
+  if (/^RIFF[^]{4}WEBP/.test(head)) return "image/webp";
+  const type = (declared || "").split(";")[0].trim().toLowerCase();
+  const usable = /^[a-z0-9.+-]{1,60}\/[a-z0-9.+-]{1,100}$/.test(type) && !/^image\/(png|jpeg|gif|webp)$/.test(type);
+  // curl が既定でつける種類は、中身を表していない
+  return usable && type !== "application/x-www-form-urlencoded" ? type : "application/octet-stream";
+}
+
+function fileResponse({ name, type, bytes }) {
+  const encoded = encodeURIComponent(name).replace(/['()*]/g, (c) => "%" + c.charCodeAt(0).toString(16).toUpperCase());
+  return new Response(bytes, {
+    headers: {
+      "content-type": type,
+      "content-disposition": `attachment; filename*=UTF-8''${encoded}`,
+      "content-security-policy": "default-src 'none'; sandbox",
+      "cache-control": "no-store",
+      "x-content-type-options": "nosniff",
+    },
+  });
+}
+
+// Drive のリンクからファイル（フォルダ）の ID を取り出す。取り出せなければ null。
+// 同じファイルでも URL の書き方はいくつもあるので、許可は ID で見分ける。
+// 画面側（ui.client.txt の driveId）と同じ規則にしておくこと。
+function driveId(link) {
+  const u = URL.canParse(link) ? new URL(link) : null;
+  if (!u || !/^https?:$/.test(u.protocol) || !/^(drive|docs)\.google\.com$/.test(u.hostname) || u.port || u.username || u.password) return null;
+  const path = u.pathname.replace(/^\/a\/[^/]+(?=\/)/, "").replace(/\/u\/\d+(?=\/)/, "");
+  const m = /^\/(?:[a-z]+\/d\/(?:e\/)?|drive\/(?:mobile\/)?folders\/)([\w-]{10,200})(?:\/|$)/.exec(path);
+  if (m) return m[1];
+  const ids = u.searchParams.getAll("id");
+  return /^\/(open|uc|folderview|thumbnail)$/.test(path) && ids.length === 1 && /^[\w-]{10,200}$/.test(ids[0]) ? ids[0] : null;
+}
+
+const ROUTES = {
+  "GET /api/me": "me",
+  "GET /api/agents": "agents",
+  "GET /api/inbox": "inbox",
+  "GET /api/messages": "listMessages",
+  "POST /api/messages": "postMessage",
+  "POST /api/decisions/answer": "answerDecision",
+  "POST /api/ack": "ack",
+  "POST /api/progress": "progress",
+  "GET /api/threads": "listThreads",
+  "POST /api/threads": "createThread",
+  "GET /api/files": "getFile",
+  "POST /api/files": "uploadFile",
+  "GET /api/drive/links": "listDrive",
+  "GET /api/drive/status": "driveStatus",
+  "POST /api/drive/request": "requestDrive",
+  "POST /api/drive/grant": "grantDrive",
+  "POST /api/drive/revoke": "revokeDrive",
+  "GET /api/tasks": "listTasks",
+  "POST /api/tasks": "createTask",
+  "POST /api/tasks/state": "setState",
+};
+
+const PAGE_HEADERS = {
+  "cache-control": "no-store",
+  "x-content-type-options": "nosniff",
+  "referrer-policy": "no-referrer",
+  "content-security-policy":
+    "default-src 'none'; script-src 'self'; style-src 'unsafe-inline'; img-src data: blob:; connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'",
+};
+
+export default {
+  async fetch(request, env) {
+    const url = new URL(request.url);
+    const route = `${request.method} ${url.pathname}`;
+    if (route === "GET /health") return json({ ok: true, service: "agent-room" });
+    if (route === "GET /") {
+      return new Response(HTML, { headers: { ...PAGE_HEADERS, "content-type": "text/html; charset=utf-8" } });
+    }
+    if (route === "GET /app.js") {
+      return new Response(CLIENT_JS, { headers: { ...PAGE_HEADERS, "content-type": "text/javascript; charset=utf-8" } });
+    }
+    if (!url.pathname.startsWith("/api/")) return json({ error: "not_found" }, 404);
+
+    // 未認証の相手には、経路の有無も教えない。
+    const room = env.ROOM.get(env.ROOM.idFromName("main"));
+    const actor = await authenticate(request, room);
+    if (!actor) {
+      return json({ error: "unauthorized", message: "有効なトークンが必要です" }, 401, { "www-authenticate": "Bearer" });
+    }
+    const op = ROUTES[route];
+    if (!op) return json({ error: "not_found" }, 404);
+    try {
+      const input = op === "uploadFile" ? await readFile(request, url.searchParams)
+        : request.method === "POST" ? await readJson(request) : Object.fromEntries(url.searchParams);
+      const { status, data } = await room.run(op, actor, input);
+      if (op === "getFile" && status === 200) return fileResponse(data);
+      return json(data, status);
+    } catch (e) {
+      if (e instanceof ApiError) return json({ error: e.code, message: e.message }, e.status);
+      console.error(op, e?.message);
+      return json({ error: "internal" }, 500);
+    }
+  },
+};
+
+export class Room extends DurableObject {
+  constructor(ctx, env) {
+    super(ctx, env);
+    this.sql = ctx.storage.sql;
+    // messages が追記専用の履歴。tasks はその最新状態だけを集約した表。
+    this.sql.exec(`
+      CREATE TABLE IF NOT EXISTS messages (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at TEXT NOT NULL, sender TEXT NOT NULL, recipient TEXT,
+        kind TEXT NOT NULL, body TEXT NOT NULL, task_id INTEGER, data TEXT
+      );
+      CREATE TRIGGER IF NOT EXISTS messages_no_update BEFORE UPDATE ON messages
+        BEGIN SELECT RAISE(ABORT, 'messages is append-only'); END;
+      CREATE TRIGGER IF NOT EXISTS messages_no_delete BEFORE DELETE ON messages
+        BEGIN SELECT RAISE(ABORT, 'messages is append-only'); END;
+      CREATE TABLE IF NOT EXISTS tasks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        title TEXT NOT NULL, creator TEXT NOT NULL, assignee TEXT NOT NULL,
+        completion_conditions TEXT NOT NULL, next_report_deadline TEXT NOT NULL,
+        state TEXT NOT NULL, waiting_for TEXT, waiting_until TEXT,
+        created_at TEXT NOT NULL, updated_at TEXT NOT NULL,
+        last_report_at TEXT, last_report TEXT, last_evidence_at TEXT
+      );
+      CREATE TABLE IF NOT EXISTS handled (
+        agent TEXT NOT NULL, message_id INTEGER NOT NULL, at TEXT NOT NULL,
+        PRIMARY KEY (agent, message_id)
+      ) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS decision_answers (
+        message_id INTEGER PRIMARY KEY, answer TEXT NOT NULL, answered_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS config (id INTEGER PRIMARY KEY CHECK (id = 1), version INTEGER NOT NULL, json TEXT NOT NULL);
+      CREATE TABLE IF NOT EXISTS seen (agent TEXT PRIMARY KEY, at TEXT NOT NULL) WITHOUT ROWID;
+      CREATE TABLE IF NOT EXISTS threads (
+        id INTEGER PRIMARY KEY AUTOINCREMENT, name TEXT NOT NULL, creator TEXT NOT NULL, created_at TEXT NOT NULL
+      );
+      CREATE TABLE IF NOT EXISTS files (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL, type TEXT NOT NULL, size INTEGER NOT NULL,
+        uploader TEXT NOT NULL, created_at TEXT NOT NULL,
+        message_id INTEGER, position INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS files_message ON files (message_id, position);
+      CREATE TABLE IF NOT EXISTS file_chunks (
+        file_id INTEGER NOT NULL, seq INTEGER NOT NULL, data BLOB NOT NULL, PRIMARY KEY (file_id, seq)
+      );
+      CREATE TABLE IF NOT EXISTS drive_events (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        at TEXT NOT NULL, actor TEXT NOT NULL, action TEXT NOT NULL,
+        file_id TEXT NOT NULL, url TEXT NOT NULL, message_id INTEGER
+      );
+      CREATE INDEX IF NOT EXISTS drive_events_file ON drive_events (file_id, id);
+      CREATE TRIGGER IF NOT EXISTS drive_events_no_update BEFORE UPDATE ON drive_events
+        BEGIN SELECT RAISE(ABORT, 'drive_events is append-only'); END;
+      CREATE TRIGGER IF NOT EXISTS drive_events_no_delete BEFORE DELETE ON drive_events
+        BEGIN SELECT RAISE(ABORT, 'drive_events is append-only'); END;
+    `);
+    // 後から加えた列。既存の発言は NULL（スレッドなし）のままで、行の書き換えは起きない。
+    if (!this.sql.exec("PRAGMA table_info(messages)").toArray().some((c) => c.name === "thread_id")) {
+      this.sql.exec("ALTER TABLE messages ADD COLUMN thread_id INTEGER");
+    }
+    this.sql.exec("CREATE INDEX IF NOT EXISTS messages_thread ON messages (thread_id, id)");
+  }
+
+  // 再公開した設定は拠点ごとにばらばらに届く。いちばん新しい版だけを採用して保存し、
+  // 古い設定を持つ拠点からの要求も新しい版で判定する（失効済みトークンの生き残りを防ぐ）。
+  authenticate(hash, agentsJson) {
+    const { version } = JSON.parse(agentsJson);
+    this.sql.exec(
+      `INSERT INTO config VALUES (1, ?, ?) ON CONFLICT (id) DO UPDATE
+       SET version = excluded.version, json = excluded.json WHERE excluded.version > config.version`, version, agentsJson);
+    for (const agent of this.config().agents) {
+      const token = agent.tokens.find((t) => t.sha256 === hash);
+      if (token) return token.revoked_at ? null : { name: agent.name, role: agent.role };
+    }
+    return null;
+  }
+
+  config() {
+    return JSON.parse(this.sql.exec("SELECT json FROM config").one().json);
+  }
+
+  // 1リクエスト＝1トランザクション。途中で失敗したら何も残さない。
+  run(op, actor, input) {
+    this.now = new Date().toISOString();
+    this.sql.exec("INSERT INTO seen VALUES (?, ?) ON CONFLICT (agent) DO UPDATE SET at = excluded.at", actor.name, this.now);
+    try {
+      return this.ctx.storage.transactionSync(() => {
+        const data = this[op](actor, input);
+        return { status: data.created ? 201 : 200, data };
+      });
+    } catch (e) {
+      if (e instanceof ApiError) return { status: e.status, data: { error: e.code, message: e.message } };
+      throw e;
+    }
+  }
+
+  // ---- 共通部品 ----
+  log(actor, kind, body, { task = null, recipient = null, data = null, thread = null } = {}) {
+    const { id } = this.sql.exec(
+      "INSERT INTO messages (at, sender, recipient, kind, body, task_id, data, thread_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?) RETURNING id",
+      this.now, actor.name, recipient, kind, body, task, data && JSON.stringify(data), thread,
+    ).one();
+    return id;
+  }
+
+  message(row) {
+    const { data: raw, task_id, ...rest } = row;
+    let data = raw ? JSON.parse(raw) : null;
+    if (row.kind === "decision") data = { ...data, ...this.decisionAnswer(row.id) };
+    // 添付のない発言の形は、これまでと変えない（キーごと出さない）。
+    const attachments = this.sql.exec("SELECT id, name, type, size FROM files WHERE message_id = ? ORDER BY position", row.id).toArray();
+    return { ...rest, task_id: task_id === null ? null : `T-${task_id}`, data, ...(attachments.length && { attachments }) };
+  }
+
+  // 投稿に添えるファイル。自分がアップロードした、まだどの発言にも使っていないものだけ。
+  attachments(actor, input) {
+    const ids = input.attachments;
+    if (ids === undefined || ids === null) return [];
+    if (!Array.isArray(ids) || !ids.every(Number.isSafeInteger)) throw bad("attachments はファイル ID（整数）の配列にしてください");
+    if (ids.length > MAX_ATTACHMENTS) throw bad(`添付は1投稿 ${MAX_ATTACHMENTS} 個までです`);
+    if (new Set(ids).size !== ids.length) throw bad("同じファイルが重なっています");
+    const files = ids.map((id) => {
+      const file = this.sql.exec("SELECT id, name, size FROM files WHERE id = ? AND uploader = ? AND message_id IS NULL", id, actor.name).toArray()[0];
+      if (!file) throw bad(`添付できるファイル ${id} はありません（自分がアップロードした未使用のものだけ添付できます）`);
+      return file;
+    });
+    if (files.reduce((sum, f) => sum + f.size, 0) > MAX_ATTACHED_BYTES) throw bad("添付は1投稿あたり合計 10MB までです");
+    return files;
+  }
+
+  attach(files, messageId) {
+    files.forEach((f, i) => this.sql.exec("UPDATE files SET message_id = ?, position = ? WHERE id = ?", messageId, i, f.id));
+    return messageId;
+  }
+
+  // messages は追記専用なので、回答は別表に置き、読むときに data へ重ねる。
+  decisionAnswer(id) {
+    const row = this.sql.exec("SELECT answer, answered_at FROM decision_answers WHERE message_id = ?", id).toArray()[0];
+    return row && { status: "answered", ...row };
+  }
+
+  // 判断の選択肢。投稿者が data に入れたほかの項目は保存しない。
+  decision(input) {
+    const options = input.data?.options;
+    if (!Array.isArray(options) || options.length < 2 || options.length > 6) throw bad("data.options は選択肢 2〜6 個の配列にしてください");
+    if (!options.every((o) => typeof o === "string" && o.trim() && o.length <= 80)) throw bad("選択肢は空でない 80 文字以内の文字列にしてください");
+    if (new Set(options).size !== options.length) throw bad("同じ選択肢が重なっています");
+    return { options, status: "open" };
+  }
+
+  task(input) {
+    const m = /^T-(\d{1,15})$/.exec(text(input, "task_id", 20));
+    const row = m && this.sql.exec("SELECT * FROM tasks WHERE id = ?", Number(m[1])).toArray()[0];
+    if (!row) throw new ApiError(404, "not_found", "その task_id の仕事はありません");
+    return row;
+  }
+
+  view(id) {
+    const row = this.sql.exec("SELECT * FROM tasks WHERE id = ?", id).one();
+    return { ...row, id: `T-${row.id}`, state_label: STATE_LABEL[row.state] };
+  }
+
+  // 返信先は data に入れるだけで、宛先や仕事の状態には影響しない。
+  reply(input) {
+    const id = input.reply_to;
+    if (id === undefined || id === null) return null;
+    if (!Number.isSafeInteger(id)) throw bad("reply_to はメッセージ ID の整数にしてください");
+    if (!this.sql.exec("SELECT 1 FROM messages WHERE id = ?", id).toArray().length) throw bad("reply_to のメッセージはありません");
+    return { reply_to: id };
+  }
+
+  // 投稿先のスレッド。省略と null はスレッドなし。
+  thread(input) {
+    const id = input.thread_id;
+    if (id === undefined || id === null) return null;
+    if (!Number.isSafeInteger(id)) throw bad("thread_id はスレッド ID の整数にしてください");
+    if (!this.sql.exec("SELECT 1 FROM threads WHERE id = ?", id).toArray().length) throw bad("その thread_id のスレッドはありません");
+    return id;
+  }
+
+  isActive(name) {
+    return this.agents().agents.some((a) => a.name === name && a.active);
+  }
+
+  // 自由発言の宛先。届け先の指定であって、履歴はこれまでどおり全員が読める。
+  recipient(input) {
+    const name = text(input, "recipient", 60, false) ?? ALL;
+    if (name !== ALL && !this.isActive(name)) throw bad('recipient は "*"（全体）か登録済みのエージェント名にしてください');
+    return name;
+  }
+
+  requireAssignee(actor, task) {
+    if (task.assignee !== actor.name) throw forbidden("この仕事の担当ではありません");
+  }
+
+  requireState(task, allowed) {
+    if (!allowed.includes(task.state)) {
+      throw conflict(`今の状態は「${STATE_LABEL[task.state]}」です。この操作ができるのは「${allowed.map((s) => STATE_LABEL[s]).join("／")}」のときだけです`);
+    }
+  }
+
+  move(task, to, { waiting_for = null, waiting_until = null } = {}) {
+    this.sql.exec("UPDATE tasks SET state = ?, waiting_for = ?, waiting_until = ?, updated_at = ? WHERE id = ?",
+      to, waiting_for, waiting_until, this.now, task.id);
+    return { from: task.state, to };
+  }
+
+  reported(task, body, evidence) {
+    this.sql.exec("UPDATE tasks SET last_report_at = ?, last_report = ?, last_evidence_at = coalesce(?, last_evidence_at) WHERE id = ?",
+      this.now, body, evidence ? this.now : null, task.id);
+  }
+
+  handle(agent, where, ...args) {
+    this.sql.exec(`INSERT OR IGNORE INTO handled SELECT ?, id, ? FROM messages WHERE ${where}`, agent, this.now, ...args);
+  }
+
+  issue(actor, task, from) {
+    this.move(task, "issued");
+    this.log(actor, "request", `${task.title}\n\n完了条件：${task.completion_conditions}`, {
+      task: task.id, recipient: task.assignee,
+      data: { from, to: "issued", next_report_deadline: task.next_report_deadline },
+    });
+  }
+
+  // ---- API ----
+  me(actor) {
+    return { name: actor.name, role: actor.role, can_create_tasks: ROLES[actor.role].create, can_accept: ROLES[actor.role].accept, config_version: this.config().version };
+  }
+
+  agents() {
+    const seen = Object.fromEntries(this.sql.exec("SELECT agent, at FROM seen").toArray().map((r) => [r.agent, r.at]));
+    return {
+      agents: this.config().agents.map((a) => ({
+        name: a.name, role: a.role, can_accept: ROLES[a.role].accept,
+        active: a.tokens.some((t) => !t.revoked_at), last_seen_at: seen[a.name] || null,
+      })),
+    };
+  }
+
+  inbox(actor) {
+    const limit = 100;
+    const rows = this.sql.exec(
+      `SELECT * FROM messages m WHERE recipient IN (?, ?) AND sender <> ?
+       AND NOT EXISTS (SELECT 1 FROM handled h WHERE h.agent = ? AND h.message_id = m.id)
+       ORDER BY id LIMIT ?`, actor.name, ALL, actor.name, actor.name, limit + 1).toArray();
+    return { messages: rows.slice(0, limit).map((r) => this.message(r)), has_more: rows.length > limit };
+  }
+
+  listMessages(actor, q) {
+    const after = integer(q.after, "after", 0, 0, Number.MAX_SAFE_INTEGER);
+    const limit = integer(q.limit, "limit", 100, 1, 200);
+    // thread_id：省略＝すべて、none＝スレッドなし、整数＝そのスレッド
+    let where = "", args = [];
+    if (q.thread_id === "none") where = "AND thread_id IS NULL";
+    else if (q.thread_id !== undefined) {
+      if (!/^\d{1,15}$/.test(q.thread_id)) throw bad("thread_id はスレッド ID の整数か none にしてください");
+      where = "AND thread_id = ?";
+      args = [this.thread({ thread_id: Number(q.thread_id) })];
+    }
+    const rows = this.sql.exec(`SELECT * FROM messages WHERE id > ? ${where} ORDER BY id LIMIT ?`, after, ...args, limit + 1).toArray();
+    const page = rows.slice(0, limit);
+    return { messages: page.map((r) => this.message(r)), next_after: page.at(-1)?.id ?? after, has_more: rows.length > limit };
+  }
+
+  threadView(id = null) {
+    return this.sql.exec(
+      `SELECT t.id, t.name, t.creator, t.created_at, count(m.id) AS message_count, max(m.at) AS last_message_at
+       FROM threads t LEFT JOIN messages m ON m.thread_id = t.id
+       WHERE ? IS NULL OR t.id = ? GROUP BY t.id ORDER BY t.id`, id, id).toArray();
+  }
+
+  listThreads() {
+    return { threads: this.threadView() };
+  }
+
+  // どの席でも作れる。同じ名前も許す（区別は ID）。
+  createThread(actor, input) {
+    const name = text(input, "name", 60).replace(/\s+/g, " ").trim();
+    const { id } = this.sql.exec("INSERT INTO threads (name, creator, created_at) VALUES (?, ?, ?) RETURNING id", name, actor.name, this.now).one();
+    return { created: true, thread: this.threadView(id)[0] };
+  }
+
+  postMessage(actor, input) {
+    const kind = text(input, "kind", 20);
+    if (!POSTABLE.includes(kind)) throw bad(`kind は ${POSTABLE.join("/")} のどれかにしてください（依頼・受領・進捗・状態変更は専用操作で行います）`);
+    const files = this.attachments(actor, input);
+    // 本文なしで送れるのは添付があるときだけ。添付を知らない読み手にも分かるよう、名前を本文にする。
+    const blank = files.length && (input.body == null || (typeof input.body === "string" && !input.body.trim()));
+    const body = blank ? "添付：" + files.map((f) => f.name).join("、") : text(input, "body", 8000);
+    const thread = this.thread(input);
+    let data = this.reply(input);
+    if (kind === "decision") data = { ...this.decision(input), ...data };
+    if (kind !== "result" && input.task_id == null) {
+      return { created: true, id: this.attach(files, this.log(actor, kind, body, { recipient: this.recipient(input), data, thread })) };
+    }
+    const task = this.task(input);
+    if (kind === "result") {
+      this.requireAssignee(actor, task);
+      this.requireState(task, ["working", "waiting"]);
+      data = { ...this.move(task, "reported"), ...data };
+      this.reported(task, body, null);
+    }
+    // 仕事つきの発言は（recipient の指定より優先して）、発注者なら担当へ、それ以外なら発注者へ届く。
+    const recipient = actor.name === task.creator ? task.assignee : task.creator;
+    return { created: true, id: this.attach(files, this.log(actor, kind, body, { task: task.id, recipient, data, thread })), task: this.view(task.id) };
+  }
+
+  uploadFile(actor, { name: given, type, bytes }) {
+    const name = text({ name: given }, "name", 200);
+    // 改行などの制御文字と、文字の並び順を変えて拡張子を偽れる文字は受け付けない
+    if (/[/\\\p{Cc}\u2028-\u202e\u2066-\u2069]/u.test(name)) throw bad("name に使えない文字があります（/ \\ と制御文字）");
+    const old = new Date(Date.parse(this.now) - UNUSED_FILE_MS).toISOString();
+    this.sql.exec("DELETE FROM file_chunks WHERE file_id IN (SELECT id FROM files WHERE message_id IS NULL AND created_at < ?)", old);
+    this.sql.exec("DELETE FROM files WHERE message_id IS NULL AND created_at < ?", old);
+    const { id } = this.sql.exec("INSERT INTO files (name, type, size, uploader, created_at) VALUES (?, ?, ?, ?, ?) RETURNING id",
+      name, type, bytes.byteLength, actor.name, this.now).one();
+    for (let seq = 0; seq * CHUNK_BYTES < bytes.byteLength; seq++) {
+      this.sql.exec("INSERT INTO file_chunks VALUES (?, ?, ?)", id, seq, bytes.slice(seq * CHUNK_BYTES, (seq + 1) * CHUNK_BYTES).buffer);
+    }
+    return { created: true, file: { id, name, type, size: bytes.byteLength } };
+  }
+
+  // 発言に添えたファイルは全員が読める。投稿前のものは本人だけ。
+  getFile(actor, q) {
+    const id = /^\d{1,15}$/.test(q.id) ? Number(q.id) : null;
+    if (id === null) throw bad("id はファイル ID の整数にしてください");
+    const file = this.sql.exec("SELECT name, type, size FROM files WHERE id = ? AND (message_id IS NOT NULL OR uploader = ?)", id, actor.name).toArray()[0];
+    if (!file) throw new ApiError(404, "not_found", "その id のファイルはありません");
+    const bytes = new Uint8Array(file.size);
+    for (const { seq, data } of this.sql.exec("SELECT seq, data FROM file_chunks WHERE file_id = ? ORDER BY seq", id)) {
+      bytes.set(new Uint8Array(data), seq * CHUNK_BYTES);
+    }
+    return { name: file.name, type: file.type, bytes };
+  }
+
+  // ---- Drive リンクの許可。drive_events が追記専用の台帳で、いまの状態は最後の記録から決まる ----
+  driveLink(input) {
+    const url = text(input, "url", 2000).trim();
+    const id = driveId(url);
+    if (!id) throw bad("url は Google Drive（drive.google.com / docs.google.com）のファイルかフォルダのリンクにしてください");
+    return { id, url: new URL(url).href };
+  }
+
+  driveView({ action, actor, at, file_id, url }) {
+    const status = { grant: "approved", revoke: "revoked", request: "requested" }[action];
+    return { file_id, url, approved: status === "approved", status, by: actor, at };
+  }
+
+  driveState({ id, url }) {
+    const last = this.sql.exec("SELECT * FROM drive_events WHERE file_id = ? ORDER BY id DESC LIMIT 1", id).toArray()[0];
+    return last ? this.driveView(last) : { file_id: id, url, approved: false, status: "none", by: null, at: null };
+  }
+
+  driveRecord(actor, action, { id, url }, messageId = null) {
+    this.sql.exec("INSERT INTO drive_events (at, actor, action, file_id, url, message_id) VALUES (?, ?, ?, ?, ?, ?)",
+      this.now, actor.name, action, id, url, messageId);
+  }
+
+  listDrive(actor, q) {
+    if (q.status !== undefined && q.status !== "all") throw bad("status は all だけ指定できます（省略すると許可済みだけ）");
+    const links = this.sql.exec("SELECT * FROM drive_events WHERE id IN (SELECT max(id) FROM drive_events GROUP BY file_id) ORDER BY id")
+      .toArray().map((e) => this.driveView(e));
+    return { links: q.status === "all" ? links : links.filter((l) => l.approved) };
+  }
+
+  driveStatus(actor, q) {
+    const link = this.driveLink(q);
+    const history = this.sql.exec("SELECT at, actor, action, url, message_id FROM drive_events WHERE file_id = ? ORDER BY id", link.id).toArray();
+    return { link: this.driveState(link), history };
+  }
+
+  // 申請は運用者宛ての質問として発言にも残す。画面では、その発言に「許可する」ボタンが出る。
+  requestDrive(actor, input) {
+    const link = this.driveLink(input);
+    const reason = text(input, "reason", 1000, false);
+    const thread = this.thread(input);
+    const now = this.driveState(link);
+    if (now.approved || now.status === "requested") return { ok: true, already: true, link: now };
+    const operator = this.agents().agents.find((a) => a.role === "operator" && a.active);
+    const id = this.log(actor, "question", `Driveリンクの許可をお願いします\n${link.url}${reason ? `\n理由：${reason}` : ""}`, { recipient: operator?.name ?? ALL, thread });
+    this.driveRecord(actor, "request", link, id);
+    return { created: true, id, link: this.driveState(link) };
+  }
+
+  grantDrive(actor, input) {
+    return this.decideDrive(actor, input, "grant");
+  }
+
+  // 許可の取り消し。申請中のリンクに使うと、申請を断ったことになる。
+  revokeDrive(actor, input) {
+    return this.decideDrive(actor, input, "revoke");
+  }
+
+  decideDrive(actor, input, action) {
+    // 権限の判定を先に行う。リンクの正しさや状態に関係なく、運用者でなければ必ず 403。
+    if (actor.role !== "operator") throw forbidden("Driveリンクの許可と取り消しができるのは運用者だけです");
+    const link = this.driveLink(input);
+    const now = this.driveState(link);
+    if (action === "grant" ? now.approved : !["approved", "requested"].includes(now.status)) return { ok: true, already: true, link: now };
+    this.driveRecord(actor, action, link);
+    if (now.status === "requested") {
+      const { message_id } = this.sql.exec("SELECT message_id FROM drive_events WHERE file_id = ? AND action = 'request' ORDER BY id DESC LIMIT 1", link.id).one();
+      const { thread_id } = this.sql.exec("SELECT thread_id FROM messages WHERE id = ?", message_id).one();
+      this.handle(actor.name, "id = ? AND recipient IN (?, ?)", message_id, actor.name, ALL);
+      this.log(actor, "answer", `Driveリンクを許可${action === "grant" ? "しました" : "しませんでした"}（申請 #${message_id} への回答）`, {
+        recipient: now.by, data: { reply_to: message_id }, thread: thread_id,
+      });
+    }
+    return { ok: true, link: this.driveState(link) };
+  }
+
+  answerDecision(actor, input) {
+    // 権限の判定を先に行う。対象の有無や状態に関係なく、運用者でなければ必ず 403。
+    if (actor.role !== "operator") throw forbidden("判断に答えられるのは運用者だけです");
+    const id = input.message_id;
+    if (!Number.isSafeInteger(id)) throw bad("message_id はメッセージ ID の整数にしてください");
+    const choice = text(input, "choice", 80);
+    const row = this.sql.exec("SELECT * FROM messages WHERE id = ? AND kind = 'decision'", id).toArray()[0];
+    if (!row) throw bad("その message_id の判断はありません");
+    const { status, options } = this.message(row).data;
+    if (status !== "open") throw bad("この判断は回答済みです");
+    if (!options.includes(choice)) throw bad("choice は選択肢のどれかと同じ文字列にしてください");
+    this.sql.exec("INSERT INTO decision_answers VALUES (?, ?, ?)", id, choice, this.now);
+    this.handle(actor.name, "id = ? AND recipient IN (?, ?)", id, actor.name, ALL);
+    const answer = this.log(actor, "answer", `「${choice}」を選びました（判断 #${id} への回答）`, {
+      task: row.task_id, recipient: row.sender, data: { reply_to: id }, thread: row.thread_id, // 回答は判断と同じスレッドに並べる
+    });
+    return { created: true, id: answer, decision: this.message(row) };
+  }
+
+  ack(actor, input) {
+    if (input.message_id != null) {
+      if (input.task_id != null) throw bad("task_id と message_id はどちらか片方にしてください");
+      const id = integer(input.message_id, "message_id", 0, 0, Number.MAX_SAFE_INTEGER);
+      const row = this.sql.exec("SELECT recipient, kind FROM messages WHERE id = ?", id).toArray()[0];
+      if (!row || ![actor.name, ALL].includes(row.recipient)) throw new ApiError(404, "not_found", "自分宛てにその message_id はありません");
+      if (row.kind === "request") throw bad("依頼の受領は task_id で行ってください");
+      this.handle(actor.name, "id = ?", id);
+      return { ok: true, message_id: id };
+    }
+    const task = this.task(input);
+    this.requireAssignee(actor, task);
+    if (task.state !== "issued" && task.state !== "draft") return { ok: true, already: true, task: this.view(task.id) };
+    this.requireState(task, ["issued"]);
+    this.log(actor, "ack", "受領しました", { task: task.id, data: this.move(task, "acked") });
+    this.handle(actor.name, "task_id = ? AND kind = 'request' AND recipient = ?", task.id, actor.name);
+    return { ok: true, task: this.view(task.id) };
+  }
+
+  progress(actor, input) {
+    const task = this.task(input);
+    const body = text(input, "body", 8000);
+    const evidence = text(input, "evidence", 4000, false);
+    this.requireAssignee(actor, task);
+    this.requireState(task, ["acked", "working", "waiting"]);
+    const id = this.log(actor, "progress", body, { task: task.id, data: { ...this.move(task, "working"), evidence } });
+    this.reported(task, body, evidence);
+    return { created: true, id, task: this.view(task.id) };
+  }
+
+  listTasks() {
+    return { tasks: this.sql.exec("SELECT id FROM tasks ORDER BY id DESC LIMIT 200").toArray().map((r) => this.view(r.id)) };
+  }
+
+  createTask(actor, input) {
+    if (!ROLES[actor.role].create) throw forbidden("仕事を作れるのは司令塔と運用者だけです");
+    const t = {
+      title: text(input, "title", 200),
+      assignee: text(input, "assignee", 60),
+      completion_conditions: text(input, "completion_conditions", 4000),
+      next_report_deadline: time(input, "next_report_deadline"),
+    };
+    if (input.draft !== undefined && typeof input.draft !== "boolean") throw bad("draft は true か false にしてください");
+    if (!this.isActive(t.assignee)) throw bad("assignee は登録済みのエージェント名にしてください");
+    const { id } = this.sql.exec(
+      `INSERT INTO tasks (title, creator, assignee, completion_conditions, next_report_deadline, state, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, 'draft', ?, ?) RETURNING id`,
+      t.title, actor.name, t.assignee, t.completion_conditions, t.next_report_deadline, this.now, this.now).one();
+    this.log(actor, "state", `発注準備：${t.title}`, { task: id, data: { from: null, to: "draft", ...t } });
+    if (!input.draft) this.issue(actor, { ...t, id, state: "draft" }, "draft");
+    return { created: true, task: this.view(id) };
+  }
+
+  setState(actor, input) {
+    const to = text(input, "state", 20);
+    const can = ROLES[actor.role];
+    if (to === "done") {
+      // 権限の判定を先に行う。仕事の有無や状態に関係なく、権限がなければ必ず 403。
+      if (!can.accept) throw forbidden("完了にできるのは検収権限のあるトークンだけです");
+      const task = this.task(input);
+      this.requireState(task, ["reported"]);
+      this.log(actor, "state", "検収して完了にしました", { task: task.id, data: this.move(task, "done") });
+      this.handle(actor.name, "task_id = ? AND kind = 'result' AND recipient = ?", task.id, actor.name);
+      return { ok: true, task: this.view(task.id) };
+    }
+    if (to === "issued") {
+      if (!can.create) throw forbidden("発注できるのは司令塔と運用者だけです");
+      const task = this.task(input);
+      this.requireState(task, ["draft"]);
+      this.issue(actor, task, "draft");
+      return { ok: true, task: this.view(task.id) };
+    }
+    if (to === "waiting") {
+      const task = this.task(input);
+      this.requireAssignee(actor, task);
+      const wait = { waiting_for: text(input, "waiting_for", 500), waiting_until: time(input, "waiting_until") };
+      this.requireState(task, ["working"]);
+      this.log(actor, "state", `待ち：${wait.waiting_for}`, { task: task.id, data: { ...this.move(task, "waiting", wait), ...wait } });
+      return { ok: true, task: this.view(task.id) };
+    }
+    throw bad("state は issued / waiting / done のどれかにしてください（受領は ack、作業中は progress、報告は kind=result）");
+  }
+}

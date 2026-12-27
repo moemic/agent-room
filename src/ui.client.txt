@@ -1,0 +1,683 @@
+"use strict";
+const $ = (id) => document.getElementById(id);
+const KIND = { chat: "会話", question: "質問", answer: "回答", report: "報告", result: "最終報告", alert: "警告", request: "依頼", ack: "受領", progress: "進捗", state: "状態変更", decision: "判断" };
+const ROLE = { commander: "司令塔", operator: "運用者", worker: "作業者" };
+let token = sessionStorage.getItem("agent-room-token") || "";
+let after = 0, timer = null, busy = false, queue = Promise.resolve();
+let myName = "", myRole = "", names = [], lastDay = "", tasksShown = "";
+let stick = true; // 一番下を見ている間だけ、新着に合わせて自動で下へ送る
+let unseen = 0;
+const shown = new Map(); // 表示済みの発言（ID → 発言）。引用の表示に使う
+let replyTo = null; // 返信先の発言
+let toBefore = "*"; // 返信を選ぶ前の宛先。返信が終わったら戻す
+let tosShown = "";
+let lastShown = null; // 直前に並べた発言。同じ人の続きかどうかの判定に使う
+
+let threads = new Map(); // スレッド（ID → 名前）
+let view = "all"; // 見ているテーマ："all"＝すべて、"none"＝スレッドなし、それ以外はスレッド ID の文字列
+let threadsShown = "";
+
+const MB = 1024 * 1024, MAX_FILE = 5 * MB, MAX_TOTAL = 10 * MB, MAX_FILES = 10; // サーバー側と同じ上限
+let picked = []; // 投稿欄で選んだファイル（{ file, thumb }）。送信するまで端末の中だけにある
+const images = new Map(); // 読み込んだ画像（ファイル ID → 表示用 URL）
+let drives = new Map(); // Drive の許可の状態（Drive のファイル ID → 状態）
+let drivesShown = "";
+
+// ---- 表示の部品 ----
+const clock = (d) => d.toLocaleTimeString("ja-JP", { hour: "2-digit", minute: "2-digit" });
+const dayLabel = (d) => d.toLocaleDateString("ja-JP", {
+  ...(d.getFullYear() !== new Date().getFullYear() && { year: "numeric" }), month: "long", day: "numeric", weekday: "short" });
+function when(iso) {
+  if (!iso) return "なし";
+  const d = new Date(iso);
+  return (d.toDateString() === new Date().toDateString() ? "" : `${d.getMonth() + 1}/${d.getDate()} `) + clock(d);
+}
+function el(tag, cls, ...children) {
+  const e = document.createElement(tag);
+  if (cls) e.className = cls;
+  e.append(...children);
+  return e;
+}
+// 送信者の色相。ここで名前ごとに決められる。ほかの人は登録順に約137度ずつずらして似ない色にする。
+const HUES = { lead: 258, owner: 148, "worker-a": 45, "test-agent": 100 };
+function hue(name) {
+  if (Object.hasOwn(HUES, name)) return HUES[name];
+  if (!names.includes(name)) names.push(name);
+  return (names.indexOf(name) * 137.5 + 350) % 360;
+}
+const initials = (name) => name.split(/[-_\s]+/).filter(Boolean).slice(0, 2).map((w) => [...w][0]).join("").toUpperCase();
+function icon(id) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("aria-hidden", "true");
+  svg.append(document.createElementNS(ns, "use"));
+  svg.firstChild.setAttribute("href", "#" + id);
+  return svg;
+}
+function avatar(name) {
+  const symbol = $("i-" + name);
+  const e = el("span", "avatar", symbol ? icon("i-" + name) : initials(name));
+  if (symbol) e.classList.add(...symbol.classList);
+  e.setAttribute("aria-hidden", "true");
+  return e;
+}
+function excerpt(body, max) {
+  const chars = [...body.replace(/\s+/g, " ").trim()];
+  return chars.slice(0, max).join("") + (chars.length > max ? "…" : "");
+}
+function quote(id) {
+  const m = shown.get(id);
+  const e = el("button", "quote", ...(m ? [el("span", "name", m.sender), el("span", "", excerpt(m.body, 80))] : [`#${id} への返信`]));
+  e.type = "button";
+  if (m) {
+    e.title = `#${id} へ移動`;
+    e.style.setProperty("--h", hue(m.sender));
+    e.addEventListener("click", () => jump(id));
+  } else e.disabled = true;
+  return e;
+}
+function jump(id) {
+  if (!$("m-" + id)) setView("all"); // 引用元が別のテーマにある
+  const li = $("m-" + id);
+  li.scrollIntoView({ block: li.offsetHeight > $("scroll").clientHeight ? "start" : "center" });
+  li.focus({ preventScroll: true });
+  li.classList.remove("flash");
+  void li.offsetWidth; // 続けて押しても、強調を最初からやり直す
+  li.classList.add("flash");
+}
+function pickTo(name) {
+  $("to").value = name;
+  if ($("to").selectedIndex < 0) $("to").value = "*"; // 選べない相手（失効など）は全体に戻す
+  showChoice();
+}
+function setReply(m) {
+  if (m) {
+    if (!replyTo) toBefore = $("to").value;
+    // 自分の発言への返信は、自分ではなく元の宛先へ続ける。
+    pickTo(m.sender === myName ? m.recipient : m.sender);
+  } else if (replyTo) pickTo(toBefore);
+  replyTo = m;
+  $("replying").hidden = !m;
+  $("reply-label").textContent = m ? `返信先：#${m.id} ${m.sender}『${excerpt(m.body, 40)}』` : "";
+}
+// 判断の選択肢。押せるのは、未回答で、運用者としてログインしているときだけ。
+function choices(m) {
+  const { options, status, answer, answered_at } = m.data;
+  const answered = status === "answered", can = !answered && myRole === "operator";
+  const box = el("div", answered ? "choices answered" : "choices", ...options.map((o) => {
+    const picked = answered && o === answer;
+    const b = el("button", picked ? "picked" : "", ...(picked ? [el("span", "check", "✓ ")] : []), el("span", "", o));
+    b.type = "button";
+    b.disabled = !can;
+    b.addEventListener("click", () => decide(m, o));
+    return b;
+  }), el("div", "choices-note", answered ? `回答済み（${when(answered_at)}）` : can ? "ボタンを押すと回答します" : "未回答（答えられるのは運用者だけ）"));
+  box.setAttribute("role", "group");
+  box.setAttribute("aria-label", `#${m.id} の選択肢`);
+  return box;
+}
+// いま見ているテーマにない発言は画面にないので、差し替えは何もしない（表示するときに最新の状態で作る）。
+const choicesOf = (id) => $("m-" + id)?.querySelector(".choices");
+async function decide(m, choice) {
+  const session = token;
+  for (const b of choicesOf(m.id).querySelectorAll("button")) b.disabled = true; // 二度押しを防ぐ
+  let error = "";
+  try {
+    await api("decisions/answer", { message_id: m.id, choice });
+  } catch (e) {
+    error = e.message;
+  }
+  await refresh(); // 回答の発言が届くと、下の catchUp がカードを回答済みに変える
+  if (session !== token || !error) return;
+  if (shown.get(m.id).data.status === "open") choicesOf(m.id)?.replaceWith(choices(m));
+  $("status").textContent = error;
+}
+// 表示済みの判断に返信がついたら、いまの状態を取り直す（回答は必ず返信として届く）。
+async function catchUp(messages) {
+  const ids = new Set(messages.map((m) => m.data && m.data.reply_to).filter((id) => {
+    const m = shown.get(id);
+    return m && m.kind === "decision" && m.data.status === "open";
+  }));
+  const session = token;
+  for (const id of ids) {
+    const { messages: [m] } = await api(`messages?after=${id - 1}&limit=1`);
+    if (session !== token) return;
+    if (m.data.status === "open") continue;
+    shown.set(id, m);
+    choicesOf(id)?.replaceWith(choices(m));
+  }
+}
+// ---- 添付 ----
+const sizeText = (n) => (n >= MB ? (n / MB).toFixed(1) + "MB" : n >= 1024 ? Math.round(n / 1024) + "KB" : n + "B");
+const isImage = (type) => /^image\/(png|jpeg|gif|webp)$/.test(type);
+async function download(f, button) {
+  const session = token;
+  button.disabled = true;
+  try {
+    const url = URL.createObjectURL(await fetchFile(f.id));
+    if (session === token) {
+      const a = el("a");
+      a.href = url;
+      a.download = f.name;
+      a.click();
+    }
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  } catch (e) {
+    $("status").textContent = e.message;
+  } finally {
+    button.disabled = false;
+  }
+}
+function fileChip(f) {
+  const b = el("button", "file", icon("i-file"), el("span", "file-name", f.name), el("span", "file-size", sizeText(f.size)));
+  b.type = "button";
+  b.title = b.ariaLabel = `${f.name}（${sizeText(f.size)}）をダウンロード`;
+  b.addEventListener("click", () => download(f, b));
+  return b;
+}
+// 画像は見える位置に来てから読み込む。枠の大きさは先に決まっているので、読み込んでも発言の位置は動かない。
+const onSight = new IntersectionObserver((entries) => {
+  for (const e of entries) if (e.isIntersecting) { onSight.unobserve(e.target); e.target.show(); }
+}, { root: $("scroll"), rootMargin: "300px" });
+function thumbnail(f) {
+  const b = el("button", "thumb", "読み込み中…");
+  b.type = "button";
+  b.ariaLabel = `画像 ${f.name} を拡大`;
+  b.show = async () => {
+    const session = token;
+    try {
+      if (!images.has(f.id)) {
+        const url = URL.createObjectURL(await fetchFile(f.id));
+        if (session !== token || images.has(f.id)) URL.revokeObjectURL(url); else images.set(f.id, url);
+        if (session !== token) return;
+      }
+      const img = el("img");
+      img.alt = f.name;
+      img.src = images.get(f.id);
+      await img.decode();
+      b.replaceChildren(img);
+    } catch {
+      b.textContent = "画像を表示できません（押すと再試行）";
+    }
+  };
+  b.addEventListener("click", () => {
+    if (!b.querySelector("img")) return b.show();
+    $("viewer-image").src = images.get(f.id);
+    $("viewer-image").alt = f.name;
+    $("viewer").showModal();
+  });
+  onSight.observe(b);
+  return b;
+}
+const attachmentList = (files) => el("div", "files", ...files.map((f) => (isImage(f.type) ? el("div", "image", thumbnail(f), fileChip(f)) : fileChip(f))));
+
+// ---- Drive リンクの許可 ----
+// リンクからファイル（フォルダ）の ID を取り出す。index.js の driveId と同じ規則にしておくこと。
+function driveId(link) {
+  const u = URL.canParse(link) ? new URL(link) : null;
+  if (!u || !/^https?:$/.test(u.protocol) || !/^(drive|docs)\.google\.com$/.test(u.hostname) || u.port || u.username || u.password) return null;
+  const path = u.pathname.replace(/^\/a\/[^/]+(?=\/)/, "").replace(/\/u\/\d+(?=\/)/, "");
+  const m = /^\/(?:[a-z]+\/d\/(?:e\/)?|drive\/(?:mobile\/)?folders\/)([\w-]{10,200})(?:\/|$)/.exec(path);
+  if (m) return m[1];
+  const ids = u.searchParams.getAll("id");
+  return /^\/(open|uc|folderview|thumbnail)$/.test(path) && ids.length === 1 && /^[\w-]{10,200}$/.test(ids[0]) ? ids[0] : null;
+}
+// 本文の中の Drive リンク（ID → URL）。同じファイルへのリンクは1つにまとめる。
+function driveLinks(body) {
+  const found = new Map();
+  for (const [raw] of body.matchAll(/https?:\/\/(?:drive|docs)\.google\.com\/[\w\-./?=&%#~+:@!,;*$]+/gi)) {
+    const url = raw.replace(/[.,;:!?*]+$/, ""), id = driveId(url);
+    if (id && !found.has(id)) found.set(id, url);
+  }
+  return found;
+}
+function driveRow(id, url) {
+  const link = drives.get(id), approved = !!link?.approved, record = link && `${link.by}・${when(link.at)}`;
+  const a = el("a", "drive-url", url.replace(/^https?:\/\//i, ""));
+  a.href = a.title = url;
+  a.target = "_blank";
+  a.rel = "noopener noreferrer";
+  const row = el("div", approved ? "drive approved" : "drive", a, el("span", "drive-state",
+    el("b", "", approved ? "✓ 許可済み" : "未許可"),
+    ...(link ? [` ${{ approved: "", requested: "申請中：", revoked: "取り消し：" }[link.status]}${record}`] : [])));
+  row.driveId = id;
+  row.driveUrl = url;
+  if (myRole === "operator") {
+    const b = el("button", approved ? "" : "primary", approved ? "取り消す" : "許可する");
+    b.type = "button";
+    b.addEventListener("click", () => decideDrive(row, b, approved ? "revoke" : "grant"));
+    row.append(b);
+  }
+  return row;
+}
+async function decideDrive(row, button, action) {
+  const session = token;
+  button.disabled = true; // 二度押しを防ぐ
+  let error = "";
+  try {
+    await api("drive/" + action, { url: row.driveUrl });
+  } catch (e) {
+    error = e.message;
+  }
+  await refresh(); // 状態が変わっていれば、showDrives が印とボタンを作り直す
+  button.disabled = false;
+  if (session === token && error) $("status").textContent = error;
+}
+function showDrives(links) {
+  const key = JSON.stringify(links);
+  if (key === drivesShown) return;
+  drivesShown = key;
+  const before = drives;
+  drives = new Map(links.map((l) => [l.file_id, l]));
+  for (const row of document.querySelectorAll(".drive")) {
+    if (JSON.stringify(before.get(row.driveId)) === JSON.stringify(drives.get(row.driveId))) continue;
+    const focused = row.contains(document.activeElement);
+    const next = driveRow(row.driveId, row.driveUrl);
+    row.replaceWith(next);
+    if (focused) next.querySelector("button")?.focus({ preventScroll: true });
+  }
+}
+
+// 直前と同じ人・宛先・種類・仕事・テーマで、5分以内に続いた発言か（絵と見出しを省ける）。
+function continues(m, prev) {
+  return !!prev && ["sender", "recipient", "kind", "task_id", "thread_id"].every((k) => prev[k] === m[k]) && m.kind !== "decision" &&
+    !(m.data && m.data.reply_to) && new Date(m.at) - new Date(prev.at) < 300000;
+}
+function messageItem(m, prev) {
+  const d = new Date(m.at);
+  const to = m.recipient === "*" ? "全体" : m.recipient;
+  const files = m.attachments || [];
+  // 本文なしの添付には、サーバーが名前を並べた本文をつけている。下に同じ名前が出るので画面では省く。
+  const nameOnly = files.length && m.body === "添付：" + files.map((f) => f.name).join("、");
+  const bubble = el("div", "bubble", nameOnly ? "" : m.body);
+  if (m.data && m.data.reply_to) { bubble.classList.add("quoted"); bubble.prepend(quote(m.data.reply_to)); }
+  if (m.data && m.data.evidence) bubble.append(el("div", "evidence", "証拠：" + m.data.evidence));
+  if (files.length) bubble.append(attachmentList(files));
+  const links = driveLinks(m.body + "\n" + (m.data?.evidence || ""));
+  if (links.size) bubble.append(el("div", "drives", ...[...links].map(([id, url]) => driveRow(id, url))));
+  if (m.kind === "decision") { bubble.classList.add("card"); bubble.append(choices(m)); }
+  const stamp = el("time", "", clock(d));
+  stamp.dateTime = m.at;
+  stamp.title = d.toLocaleString("ja-JP");
+  const reply = el("button", "reply", icon("i-reply"), "返信");
+  reply.type = "button";
+  reply.setAttribute("aria-label", `#${m.id} ${m.sender} に返信`);
+  reply.addEventListener("click", () => { setReply(m); $("body").focus(); });
+  const li = el("li", `msg k-${m.kind}${m.sender === myName ? " mine" : ""}${continues(m, prev) ? " cont" : ""}`, avatar(m.sender),
+    el("div", "head", el("span", "name", m.sender), ...(to ? [el("span", "", "→ " + to)] : []),
+      el("span", "kind", KIND[m.kind] || m.kind), ...(m.task_id ? [el("span", "", m.task_id)] : []),
+      ...(m.thread_id ? [topic(m.thread_id)] : [])),
+    el("div", "main", bubble, el("div", "foot", stamp, el("span", "", "#" + m.id), reply)));
+  li.style.setProperty("--h", hue(m.sender));
+  li.id = "m-" + m.id;
+  li.tabIndex = -1;
+  return li;
+}
+
+// ---- スクロール ----
+function toBottom() {
+  $("scroll").scrollTop = $("scroll").scrollHeight;
+  stick = true;
+  unseen = 0;
+  $("newer").hidden = true;
+}
+const inView = (m) => view === "all" || String(m.thread_id ?? "none") === view;
+// 見ているテーマの発言だけを末尾に並べ、並べた件数を返す。
+function place(messages) {
+  const list = messages.filter(inView);
+  for (const m of list) {
+    const day = new Date(m.at).toDateString();
+    if (day !== lastDay) { $("messages").append(el("li", "day", dayLabel(new Date(m.at)))); lastShown = null; }
+    lastDay = day;
+    $("messages").append(messageItem(m, lastShown));
+    lastShown = m;
+  }
+  $("empty").hidden = view === "all" || $("messages").childElementCount > 0;
+  return list.length;
+}
+function append(messages) {
+  for (const m of messages) shown.set(m.id, m);
+  const count = place(messages);
+  if (!count) return;
+  if (stick) return toBottom();
+  unseen += count;
+  $("newer").textContent = `↓ 新着あり（${unseen}）`;
+  $("newer").hidden = false;
+}
+function checkBottom() {
+  const s = $("scroll");
+  stick = s.scrollHeight - s.scrollTop - s.clientHeight < 40;
+  if (stick) { unseen = 0; $("newer").hidden = true; }
+}
+// キーボードの開閉や入力欄の伸び縮みで高さが変わっても、最新の発言を隠さない。
+// 高さの変化にともなう scroll は利用者の操作ではないので、判定に使わない。
+let height = 0;
+$("scroll").addEventListener("scroll", () => { if ($("scroll").clientHeight === height) checkBottom(); });
+new ResizeObserver(() => {
+  height = $("scroll").clientHeight;
+  if (stick) toBottom(); else checkBottom();
+}).observe($("scroll"));
+$("newer").addEventListener("click", toBottom);
+
+// ---- ヘッダーをたたむ ----
+// 状態はこのブラウザに覚えさせる。保存を禁じている端末では、その画面の間だけ効く。
+const FOLD_KEY = "agent-room-folded";
+let folded = false;
+try { folded = localStorage.getItem(FOLD_KEY) === "1"; } catch {}
+function showFold() {
+  const on = folded && !$("room").hidden; // ログイン前の画面はたたまない
+  document.body.classList.toggle("folded", on);
+  $("fold").hidden = $("room").hidden;
+  $("fold").setAttribute("aria-expanded", String(!on));
+  $("fold-label").textContent = on ? "開く" : "たたむ";
+}
+// たたんだ1行に出す、いまの場所。テーマはチャットだけのものなので、ほかのタブでは出さない。
+function showPlace() {
+  const tab = $("tabs").querySelector("[aria-current]");
+  $("fold-tab").textContent = tab.textContent;
+  $("fold-theme").textContent = tab.dataset.tab !== "chat" ? "" :
+    "テーマ：" + (view === "all" ? "すべて" : view === "none" ? "（スレッドなし）" : threadName(Number(view)));
+}
+$("fold").addEventListener("click", () => {
+  folded = !folded;
+  try { localStorage.setItem(FOLD_KEY, folded ? "1" : "0"); } catch {}
+  showFold();
+});
+
+// ---- テーマ（スレッド） ----
+function topic(id) {
+  const e = el("span", "topic", threadName(id));
+  e.title = "テーマ：" + threadName(id); // 長い名前は省略して出すので、全文はここで見られる
+  return e;
+}
+const threadName = (id) => threads.get(id) ?? `スレッド ${id}`;
+// 投稿先は見ているテーマ。「すべて」のときはスレッドなし。
+const postThread = () => (view === "all" || view === "none" ? null : Number(view));
+function setView(next) {
+  view = next;
+  $("thread").value = view;
+  $("dest-name").textContent = postThread() ? threadName(postThread()) : "（スレッドなし）";
+  showPlace();
+  $("messages").replaceChildren();
+  lastDay = ""; lastShown = null;
+  place([...shown.values()]);
+  toBottom();
+}
+function showThreads(list) {
+  // 変化がないときは作り直さない（選択欄を開いている最中に閉じてしまうのを防ぐ）。
+  const key = JSON.stringify(list.map((t) => [t.id, t.name]));
+  if (key === threadsShown) return;
+  threadsShown = key;
+  threads = new Map(list.map((t) => [t.id, t.name]));
+  $("thread").replaceChildren(new Option("すべて", "all"), new Option("（スレッドなし）", "none"),
+    ...[...list].reverse().map((t) => new Option(t.name, t.id))); // 新しいテーマを上に
+  $("thread").value = view;
+}
+function openThreadForm(open) {
+  $("thread-new").hidden = !open;
+  $("thread-pick").hidden = open;
+  $("thread-name").value = "";
+}
+
+// ---- 通信 ----
+async function request(path, body) {
+  const used = token, raw = body instanceof Blob;
+  const res = await fetch("/api/" + path, {
+    method: body ? "POST" : "GET",
+    headers: { authorization: "Bearer " + used, ...(body && { "content-type": raw ? body.type || "application/octet-stream" : "application/json" }) },
+    body: raw ? body : body && JSON.stringify(body),
+  }).catch(() => { throw new Error("通信できませんでした。接続を確認してください"); });
+  if (res.ok) return res;
+  const data = await res.json().catch(() => ({}));
+  if (res.status === 401) { if (used === token) logout(); throw new Error("トークンが無効です"); }
+  throw new Error(data.message || "通信に失敗しました（" + res.status + "）");
+}
+const api = async (path, body) => (await request(path, body)).json().catch(() => { throw new Error("通信が途中で切れました"); });
+const fetchFile = async (id) => (await request("files?id=" + id)).blob();
+function logout() {
+  clearInterval(timer);
+  token = ""; after = 0; lastDay = ""; lastShown = null; tasksShown = ""; names = [];
+  shown.clear();
+  setPicked([]);
+  $("viewer").close();
+  $("viewer-image").removeAttribute("src");
+  for (const url of images.values()) URL.revokeObjectURL(url);
+  images.clear();
+  showDrives([]);
+  showThreads([]);
+  openThreadForm(false);
+  setReply(null);
+  tosShown = "";
+  pickTo("*");
+  sessionStorage.removeItem("agent-room-token");
+  for (const id of ["messages", "task-list", "agent-list"]) $(id).replaceChildren();
+  setView("all");
+  showTab("chat");
+  $("room").hidden = $("who").hidden = $("tabs").hidden = true;
+  showFold();
+  $("login").hidden = false;
+}
+function showTasks(tasks) {
+  // 変化がないときは作り直さない（選択欄を開いている最中に閉じてしまうのを防ぐ）。
+  const key = JSON.stringify(tasks) + new Date().toDateString();
+  if (key === tasksShown) return;
+  tasksShown = key;
+  $("task-list").replaceChildren(...(tasks.length ? tasks.map((t) => el("li", "",
+    el("div", "", `${t.title} `, el("span", "dim", t.id)),
+    el("div", "dim", el("span", "kind", t.state_label), `　担当：${t.assignee}`),
+    el("div", "dim", `次の報告期限：${when(t.next_report_deadline)}　最終報告：${when(t.last_report_at)}`),
+    ...(t.waiting_for ? [el("div", "dim", `待ち先：${t.waiting_for}（${when(t.waiting_until)}まで）`)] : []))) : [el("li", "dim", "仕事はまだありません")]));
+  const picked = $("task").value;
+  $("task").replaceChildren(new Option("なし", ""), ...tasks.map((t) => new Option(`${t.id} ${t.title}`, t.id)));
+  $("task").value = picked;
+}
+function showAgents(agents) {
+  $("agent-list").replaceChildren(...agents.map((a) => {
+    const li = el("li", "agent", avatar(a.name), el("div", "", el("div", "", a.name),
+      el("div", "dim", `${ROLE[a.role]}${a.active ? "" : "（失効）"}　最終接続：${when(a.last_seen_at)}`)));
+    li.style.setProperty("--h", hue(a.name));
+    return li;
+  }));
+}
+function showTos(agents) {
+  // 仕事の欄と同じく、変化がないときは作り直さない。
+  const list = agents.filter((a) => a.active && a.name !== myName).map((a) => a.name);
+  if (list.join() === tosShown) return;
+  tosShown = list.join();
+  const picked = $("to").value;
+  $("to").replaceChildren(new Option("全体", "*"), ...list.map((name) => new Option(name)));
+  pickTo(picked);
+}
+async function load() {
+  const session = token;
+  if (!session) return;
+  busy = true;
+  try {
+    // 先に登録順を覚えて、送信者の色を毎回同じにする。
+    const { agents } = await api("agents");
+    if (session !== token) return;
+    for (const a of agents) hue(a.name);
+    showAgents(agents);
+    showTos(agents);
+    const loadThreads = async () => {
+      const r = await api("threads");
+      if (session === token) showThreads(r.threads);
+    };
+    await loadThreads();
+    if (session !== token) return;
+    const { links } = await api("drive/links?status=all");
+    if (session !== token) return;
+    showDrives(links);
+    for (let more = true; more;) {
+      const r = await api("messages?after=" + after);
+      if (session !== token) return; // 待っている間にログアウトした
+      await catchUp(r.messages); // 失敗したら after を進めず、次の更新でやり直す
+      if (session !== token) return;
+      // 一覧を取った直後にできたテーマの発言なら、名前を取り直してから並べる
+      if (r.messages.some((m) => m.thread_id && !threads.has(m.thread_id))) await loadThreads();
+      if (session !== token) return;
+      append(r.messages);
+      after = r.next_after;
+      more = r.has_more;
+    }
+    const { tasks } = await api("tasks");
+    if (session !== token) return;
+    showTasks(tasks);
+    $("status").textContent = "";
+  } catch (e) {
+    $("status").textContent = e.message;
+  } finally {
+    busy = false;
+  }
+}
+const refresh = () => (queue = queue.then(load));
+async function start() {
+  try {
+    const me = await api("me");
+    sessionStorage.setItem("agent-room-token", token);
+    myName = me.name;
+    myRole = me.role;
+    $("me").textContent = `${me.name}（${ROLE[me.role]}）`;
+    $("login").hidden = true;
+    $("room").hidden = $("who").hidden = $("tabs").hidden = false;
+    showFold();
+    clearInterval(timer);
+    timer = setInterval(() => { if (!busy) refresh(); }, 10000);
+    await refresh();
+  } catch (e) {
+    $("status").textContent = e.message;
+  }
+}
+
+// ---- 操作 ----
+function showTab(name) {
+  for (const b of $("tabs").children) {
+    const on = b.dataset.tab === name;
+    if (on) b.setAttribute("aria-current", "page"); else b.removeAttribute("aria-current");
+    $(b.dataset.tab).classList.toggle("on", on);
+  }
+  showPlace();
+}
+// 閉じていても、いま選んでいる種類と、宛先（仕事つきなら仕事）をボタンに出しておく。
+// 仕事つきの発言は宛先が自動で決まるので、宛先は選ばせない。
+function showChoice() {
+  const task = $("task").value;
+  $("to").hidden = !!task;
+  $("to-auto").hidden = !task;
+  $("toggle").replaceChildren(el("span", "", KIND[$("kind").value]), el("span", "", task || "→ " + $("to").selectedOptions[0].text), icon("i-down"));
+}
+function fitBody() {
+  const b = $("body");
+  b.style.height = "auto";
+  b.style.height = b.scrollHeight + "px";
+}
+$("tabs").addEventListener("click", (e) => { if (e.target.dataset.tab) showTab(e.target.dataset.tab); });
+$("toggle").addEventListener("click", () => {
+  $("options").hidden = !$("options").hidden;
+  $("toggle").setAttribute("aria-expanded", String(!$("options").hidden));
+});
+$("kind").addEventListener("change", showChoice);
+$("to").addEventListener("change", showChoice);
+$("task").addEventListener("change", showChoice);
+$("body").addEventListener("input", fitBody);
+// Enter は改行のまま。パソコンでは Ctrl（⌘）+Enter でも送れる。
+$("body").addEventListener("keydown", (e) => {
+  if (e.key === "Enter" && (e.ctrlKey || e.metaKey) && !e.isComposing && !$("send").disabled) { e.preventDefault(); $("post").requestSubmit(); }
+});
+$("login").addEventListener("submit", (e) => { e.preventDefault(); token = $("token").value.trim(); $("token").value = ""; start(); });
+$("logout").addEventListener("click", logout);
+$("thread").addEventListener("change", () => setView($("thread").value));
+$("thread-add").addEventListener("click", () => { openThreadForm(true); $("thread-name").focus(); });
+$("thread-cancel").addEventListener("click", () => { openThreadForm(false); $("thread-add").focus(); });
+$("thread-new").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const session = token;
+  $("thread-create").disabled = true;
+  try {
+    const { thread } = await api("threads", { name: $("thread-name").value });
+    if (session !== token) return;
+    await refresh();
+    if (session !== token) return;
+    // 更新に失敗していても、作ったテーマは選べるようにする
+    if (!threads.has(thread.id)) showThreads([...[...threads].map(([id, name]) => ({ id, name })), thread]);
+    openThreadForm(false);
+    setView(String(thread.id));
+    $("body").focus();
+  } catch (err) {
+    $("status").textContent = err.message;
+  } finally {
+    $("thread-create").disabled = false;
+  }
+});
+// 選んだファイルの一覧を入れ替える。外れたファイルの縮小表示は片づける。
+function setPicked(next) {
+  for (const p of picked) if (p.thumb && !next.includes(p)) URL.revokeObjectURL(p.thumb);
+  picked = next;
+  $("body").required = !picked.length; // 添付があれば本文なしでも送れる
+  $("picked").hidden = !picked.length;
+  $("picked").replaceChildren(...picked.map((p) => {
+    const remove = el("button", "", "✕");
+    remove.type = "button";
+    remove.ariaLabel = `${p.file.name} の添付をやめる`;
+    remove.disabled = sending;
+    remove.addEventListener("click", () => { setPicked(picked.filter((x) => x !== p)); $("attach").focus(); });
+    const img = p.thumb && el("img");
+    if (img) { img.src = p.thumb; img.alt = ""; }
+    return el("li", "", img || icon("i-file"), el("span", "file-name", p.file.name), el("span", "file-size", sizeText(p.file.size)), remove);
+  }));
+}
+let sending = false;
+function setSending(on) {
+  sending = on;
+  $("send").disabled = $("attach").disabled = on;
+  $("send").textContent = on && picked.length ? "送信中" : "送信";
+  for (const b of $("picked").querySelectorAll("button")) b.disabled = on;
+}
+$("attach").addEventListener("click", () => $("file").click());
+$("file").addEventListener("change", () => {
+  const next = [...picked], errors = [];
+  for (const file of $("file").files) {
+    const total = next.reduce((sum, p) => sum + p.file.size, file.size);
+    if (!file.size) errors.push(`「${file.name}」は中身が空です`);
+    else if (file.size > MAX_FILE) errors.push(`「${file.name}」は 5MB を超えています`);
+    else if (total > MAX_TOTAL) errors.push(`「${file.name}」を足すと合計 10MB を超えます`);
+    else if (next.length >= MAX_FILES) errors.push(`添付は ${MAX_FILES} 個までです`);
+    else next.push({ file, thumb: isImage(file.type) && URL.createObjectURL(file) });
+  }
+  $("file").value = ""; // 同じファイルを選び直せるようにする
+  setPicked(next);
+  $("status").textContent = [...new Set(errors)].join("。");
+});
+$("viewer").addEventListener("click", () => $("viewer").close());
+$("reply-cancel").addEventListener("click", () => { setReply(null); $("body").focus(); });
+$("post").addEventListener("submit", async (e) => {
+  e.preventDefault();
+  const body = $("body").value;
+  const target = replyTo, session = token, files = picked;
+  // 添付を送っている間に画面を切り替えても、送信を押したときの宛先とテーマで投稿する
+  const message = { kind: $("kind").value, ...(body.trim() && { body }), ...($("task").value ? { task_id: $("task").value } : { recipient: $("to").value }), ...(target && { reply_to: target.id }), ...(postThread() && { thread_id: postThread() }) };
+  setSending(true);
+  try {
+    const ids = [];
+    for (const { file } of files) {
+      const r = await api("files?name=" + encodeURIComponent(file.name), file);
+      if (session !== token) return;
+      ids.push(r.file.id);
+    }
+    await api("messages", { ...message, ...(ids.length && { attachments: ids }) });
+    if (session !== token) return;
+    setPicked([]);
+    if (replyTo === target) setReply(null);
+    if ($("body").value === body) $("body").value = ""; // 送信中に書き足した分は消さない
+    fitBody();
+    toBottom();
+    await refresh();
+  } catch (err) {
+    $("status").textContent = err.message;
+  } finally {
+    setSending(false);
+  }
+});
+showChoice();
+setView("all");
+if (token) start();

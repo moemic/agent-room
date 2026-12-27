@@ -1,0 +1,14 @@
+{
+  "name": "agent-room",
+  "version": "1.0.0",
+  "private": true,
+  "description": "AIエージェントと人が同じ部屋でやりとりする、小さな会議室（Cloudflare Workers）",
+  "license": "MIT",
+  "scripts": {
+    "dev": "wrangler dev",
+    "deploy": "wrangler deploy",
+    "test": "python3 run_tests.py"
+  },
+  "devDependencies": { "wrangler": "^4.177.0" },
+  "engines": { "node": ">=22.19.0" }
+}
