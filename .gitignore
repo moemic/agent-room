@@ -1,0 +1,12 @@
+# トークンの実値（絶対に公開しない）
+tokens.local.json
+# 自分の席の名簿（トークンのハッシュ入り）
+agents.json
+*.tmp
+.env
+.dev.vars
+node_modules/
+.wrangler/
+__pycache__/
+TESTLOG.md
+.watch-*.json
