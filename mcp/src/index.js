@@ -212,7 +212,8 @@ const CORS = {
 async function room(env, token, method, path, body) {
   // 同じアカウントのWorker同士は公開URL経由で呼べないため、サービスバインディングを使う
   const doFetch = env.ROOM_SERVICE ? env.ROOM_SERVICE.fetch.bind(env.ROOM_SERVICE) : fetch;
-  const res = await doFetch(`${env.ROOM_URL}${path}`, {
+  const base = String(env.ROOM_URL || "").replace(/\/+$/, "");
+  const res = await doFetch(`${base}${path}`, {
     method,
     headers: { authorization: `Bearer ${token}`, "content-type": "application/json", "user-agent": "agent-room-mcp" },
     body: body === undefined ? undefined : JSON.stringify(body),
@@ -293,6 +294,11 @@ async function callTool(env, token, name, args = {}, actor = {}) {
       const req = found.data?.messages?.[0];
       if (!req || req.id !== id || !String(req.body || "").startsWith("【依頼】"))
         return { status: 400, data: { error: "bad_request", message: "その発言IDは運用者の依頼（【依頼】で始まる発言）ではありません" } };
+      // 【依頼】で始まるだけでは足りない。発言者が運用者（operator）であることまで確かめる。
+      const agents = await room(env, token, "GET", "/api/agents");
+      const sender = agents.data?.agents?.find((x) => x.name === req.sender);
+      if (!sender || sender.role !== "operator")
+        return { status: 403, data: { error: "forbidden", message: "運用者（operator）以外からの依頼は正式発注に変えられません" } };
       const created = await room(env, token, "POST", "/api/tasks", {
         title: a.title, assignee: a.assignee,
         completion_conditions: a.completion_conditions,
@@ -369,6 +375,15 @@ function validRedirect(uri) {
   } catch { return false; }
 }
 
+// client_id に封入した登録済み戻り先と、要求された戻り先が一致するか確かめる。
+async function registeredRedirect(env, clientId, redirectUri) {
+  if (!clientId || !clientId.startsWith("agent-room.")) return false;
+  try {
+    const client = await unseal(env, clientId.slice("agent-room.".length));
+    return client.kind === "client" && Array.isArray(client.redirect_uris) && client.redirect_uris.includes(redirectUri);
+  } catch { return false; }
+}
+
 function authorizePage(params, error = "") {
   const hidden = ["client_id", "redirect_uri", "state", "code_challenge", "code_challenge_method", "resource", "scope"]
     .map((k) => `<input type="hidden" name="${k}" value="${(params.get(k) || "").replace(/"/g, "&quot;")}">`).join("");
@@ -405,10 +420,16 @@ async function handleOAuth(request, env, url) {
   }
   if (url.pathname === "/oauth/register" && request.method === "POST") {
     const body = await request.json().catch(() => ({}));
+    const redirectUris = Array.isArray(body.redirect_uris) ? body.redirect_uris.map(String) : [];
+    if (!redirectUris.length || !redirectUris.every(validRedirect))
+      return json({ error: "invalid_redirect_uri", error_description: "redirect_uris には https（localhost は http 可）の戻り先を1つ以上登録してください" }, 400, CORS);
+    // 保存領域を持たないため、登録した戻り先を暗号化して client_id 自体に入れる。
+    // 認可のときに client_id を開き、戻り先が登録済みのものと一致するか確かめる。
+    const clientId = `agent-room.${await seal(env, { kind: "client", redirect_uris: redirectUris })}`;
     return json({
-      client_id: `agent-room-${crypto.randomUUID()}`,
+      client_id: clientId,
       client_id_issued_at: Math.floor(Date.now() / 1000),
-      redirect_uris: body.redirect_uris || [],
+      redirect_uris: redirectUris,
       grant_types: ["authorization_code", "refresh_token"],
       response_types: ["code"],
       token_endpoint_auth_method: "none",
@@ -416,19 +437,27 @@ async function handleOAuth(request, env, url) {
     }, 201, CORS);
   }
   if (url.pathname === "/oauth/authorize" && request.method === "GET") {
-    if (!validRedirect(url.searchParams.get("redirect_uri") || "")) return json({ error: "invalid_redirect_uri" }, 400, CORS);
+    const redirectUri = url.searchParams.get("redirect_uri") || "";
+    if (!validRedirect(redirectUri) || !(await registeredRedirect(env, url.searchParams.get("client_id") || "", redirectUri)))
+      return json({ error: "invalid_redirect_uri", error_description: "戻り先が登録済みのものと一致しません" }, 400, CORS);
+    if (!url.searchParams.get("code_challenge") || (url.searchParams.get("code_challenge_method") || "S256") !== "S256")
+      return json({ error: "invalid_request", error_description: "PKCE（S256）が必須です" }, 400, CORS);
     return authorizePage(url.searchParams);
   }
   if (url.pathname === "/oauth/authorize" && request.method === "POST") {
     const form = await request.formData();
     const params = new URLSearchParams([...form.entries()].map(([k, v]) => [k, String(v)]));
     const redirectUri = params.get("redirect_uri") || "";
-    if (!validRedirect(redirectUri)) return json({ error: "invalid_redirect_uri" }, 400, CORS);
+    if (!validRedirect(redirectUri) || !(await registeredRedirect(env, params.get("client_id") || "", redirectUri)))
+      return json({ error: "invalid_redirect_uri", error_description: "戻り先が登録済みのものと一致しません" }, 400, CORS);
+    if (!params.get("code_challenge") || (params.get("code_challenge_method") || "S256") !== "S256")
+      return json({ error: "invalid_request", error_description: "PKCE（S256）が必須です" }, 400, CORS);
     const seatToken = String(form.get("seat_token") || "").trim();
     const me = await room(env, seatToken, "GET", "/api/me");
     if (me.status !== 200) return authorizePage(params, "トークンが違うようです。もう一度入れてください。");
     const code = await seal(env, {
-      seat: seatToken, challenge: params.get("code_challenge") || "",
+      seat: seatToken, challenge: params.get("code_challenge"),
+      client_id: params.get("client_id"),
       exp: Date.now() + 5 * 60 * 1000, redirect_uri: redirectUri,
     });
     const back = new URL(redirectUri);
@@ -444,10 +473,12 @@ async function handleOAuth(request, env, url) {
       if (get("grant_type") === "authorization_code") {
         const payload = await unseal(env, get("code"));
         if (payload.exp < Date.now()) throw new Error("expired");
-        if (payload.challenge) {
-          const verifier = get("code_verifier");
-          if (!verifier || (await sha256b64u(verifier)) !== payload.challenge) throw new Error("pkce");
-        }
+        if (!payload.challenge) throw new Error("pkce");
+        const verifier = get("code_verifier");
+        if (!verifier || (await sha256b64u(verifier)) !== payload.challenge) throw new Error("pkce");
+        // コードは認可した相手（client_id）と戻り先に結び付ける。
+        if (get("client_id") && get("client_id") !== payload.client_id) throw new Error("client");
+        if (get("redirect_uri") && get("redirect_uri") !== payload.redirect_uri) throw new Error("redirect");
         seat = payload.seat;
       } else if (get("grant_type") === "refresh_token") {
         const payload = await unseal(env, get("refresh_token"));
