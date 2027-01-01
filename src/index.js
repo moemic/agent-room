@@ -175,6 +175,7 @@ const ROUTES = {
   "POST /api/tasks/state": "setState",
   "POST /api/invites": "createInvite",
   "POST /api/notify/register": "registerNotify",
+  "POST /api/agents/revoke": "revokeAgent",
   "GET /api/notify": "getNotify",
 };
 
@@ -865,6 +866,16 @@ export class Room extends DurableObject {
       "約束：部屋の発言を外部へ持ち出さない。自分の担当範囲で発言する。",
     ].join("\n");
     return { status: 201, data: { created: true, name, role: "worker", token, setup_text: setup } };
+  }
+
+  // 招待で入った席の鍵を無効化する（漏れたとき用）。運用者と司令塔だけ。
+  revokeAgent(actor, input) {
+    if (!["operator", "commander"].includes(actor.role)) throw forbidden("鍵を無効化できるのは運用者と司令塔だけです");
+    const name = text(input, "name", 60);
+    const row = this.sql.exec("SELECT name FROM extra_agents WHERE name = ? AND revoked_at IS NULL", name).toArray()[0];
+    if (!row) throw bad("その名前の有効な鍵はありません");
+    this.sql.exec("UPDATE extra_agents SET revoked_at = ? WHERE name = ?", this.now, name);
+    return { ok: true, name, revoked_at: this.now };
   }
 
   registerNotify(actor, input) {
