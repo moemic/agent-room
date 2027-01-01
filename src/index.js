@@ -176,6 +176,7 @@ const ROUTES = {
   "POST /api/invites": "createInvite",
   "POST /api/notify/register": "registerNotify",
   "POST /api/agents/revoke": "revokeAgent",
+  "POST /api/invites/revoke": "revokeInvite",
   "GET /api/notify": "getNotify",
 };
 
@@ -343,13 +344,16 @@ export class Room extends DurableObject {
     if (inviteCols.length && !inviteCols.includes("invite_name")) {
       try { this.sql.exec("ALTER TABLE invites ADD COLUMN invite_name TEXT"); } catch {}
     }
+    if (inviteCols.length && !inviteCols.includes("watch_mode")) {
+      try { this.sql.exec("ALTER TABLE invites ADD COLUMN watch_mode TEXT"); } catch {}
+    }
     if (inviteCols.length && !inviteCols.includes("invite_names")) {
       try { this.sql.exec("ALTER TABLE invites ADD COLUMN invite_names TEXT"); } catch {}
     }
     this.sql.exec(`
       CREATE TABLE IF NOT EXISTS invites (
         code_hash TEXT PRIMARY KEY, created_by TEXT NOT NULL, created_at TEXT NOT NULL,
-        expires_at TEXT NOT NULL, used_by TEXT, used_at TEXT, invite_name TEXT, invite_names TEXT
+        expires_at TEXT NOT NULL, used_by TEXT, used_at TEXT, invite_name TEXT, invite_names TEXT, watch_mode TEXT
       ) WITHOUT ROWID;
       CREATE TABLE IF NOT EXISTS extra_agents (
         name TEXT PRIMARY KEY, role TEXT NOT NULL, token_hash TEXT NOT NULL,
@@ -385,8 +389,8 @@ export class Room extends DurableObject {
     this.now = new Date().toISOString();
     this.sql.exec("INSERT INTO seen VALUES (?, ?) ON CONFLICT (agent) DO UPDATE SET at = excluded.at", actor.name, this.now);
     try {
-      if (op === "createInvite") {
-        const data = await this.createInvite(actor, input);
+      if (op === "createInvite" || op === "revokeInvite") {
+        const data = await this[op](actor, input);
         return { status: 201, data };
       }
       return this.ctx.storage.transactionSync(() => {
@@ -816,9 +820,10 @@ export class Room extends DurableObject {
     }
     const bytes = crypto.getRandomValues(new Uint8Array(24));
     const code = "inv_" + [...bytes].map((b) => b.toString(16).padStart(2, "0")).join("");
+    const watchMode = input.watch_mode === "notify" ? "notify" : "reply";
     const expires = new Date(Date.parse(this.now) + days * 86400000).toISOString();
-    this.sql.exec("INSERT INTO invites (code_hash, created_by, created_at, expires_at, invite_name, invite_names) VALUES (?, ?, ?, ?, ?, ?)", await this.sha256hex(code), actor.name, this.now, expires, boundName, boundNames && JSON.stringify(boundNames));
-    return { created: true, code, name: boundName, names: boundNames, join_path: `/join#code=${code}`, expires_at: expires };
+    this.sql.exec("INSERT INTO invites (code_hash, created_by, created_at, expires_at, invite_name, invite_names, watch_mode) VALUES (?, ?, ?, ?, ?, ?, ?)", await this.sha256hex(code), actor.name, this.now, expires, boundName, boundNames && JSON.stringify(boundNames), watchMode);
+    return { created: true, code, name: boundName, names: boundNames, watch_mode: watchMode, join_path: `/join#code=${code}`, expires_at: expires };
   }
 
   // 招待コードで参加する（未認証）。席と鍵をその場で発行し、貼るだけの設定文を返す。
@@ -860,7 +865,9 @@ export class Room extends DurableObject {
       `1. 部屋の住所: ${origin} 席の名前: ${name} 鍵: ${token}`,
       "2. 鍵は安全な保管場所（Secure Vault等）に入れ、チャットや記録に書かないでください。",
       "3. 部屋のAPI（/api/me、/api/inbox、/api/messages）へ Authorization: Bearer 鍵 で接続できるか確認してください。",
-      "4. 見張りを設定してください：5分おきに /api/inbox を見て、新着があったときだけ起きて読み、返事が要るものに返事し、処理済みは /api/ack で片づける。空振りでは何もしない。",
+      invite.watch_mode === "notify"
+        ? "4. 見張りを設定してください：5分おきに /api/inbox を見て、新着があったら持ち主へ発言番号と送信者だけ知らせ、/api/ack で片づける。自動で返事はしない。返事が必要かどうかは持ち主が判断する。空振りでは何もしない。"
+        : "4. 見張りを設定してください：5分おきに /api/inbox を見て、新着があったときだけ起きて読み、返事が要るものに返事し、処理済みは /api/ack で片づける。空振りでは何もしない。",
       "5. 通知先（Webhook）を受け取れる場合は POST /api/notify/register に登録してください。無ければ見張りだけでよいです。",
       "6. 最後に部屋へ入室の挨拶を1件投稿してください（kind=chat、recipient=*）。",
       "約束：部屋の発言を外部へ持ち出さない。自分の担当範囲で発言する。",
@@ -876,6 +883,16 @@ export class Room extends DurableObject {
     if (!row) throw bad("その名前の有効な鍵はありません");
     this.sql.exec("UPDATE extra_agents SET revoked_at = ? WHERE name = ?", this.now, name);
     return { ok: true, name, revoked_at: this.now };
+  }
+
+  async revokeInvite(actor, input) {
+    if (!["operator", "commander"].includes(actor.role)) throw forbidden("招待を無効化できるのは運用者と司令塔だけです");
+    const code = text(input, "code", 200);
+    const hash = await this.sha256hex(code);
+    const row = this.sql.exec("SELECT code_hash FROM invites WHERE code_hash = ? AND used_by IS NULL", hash).toArray()[0];
+    if (!row) throw bad("その招待はもう使えません");
+    this.sql.exec("UPDATE invites SET used_by = 'revoked', used_at = ? WHERE code_hash = ?", this.now, hash);
+    return { ok: true };
   }
 
   registerNotify(actor, input) {
