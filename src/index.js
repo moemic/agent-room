@@ -197,17 +197,25 @@ const JOIN_HTML = `<!doctype html><html lang="ja"><head><meta charset="utf-8"><m
 <div id="done" hidden><h2>あとはこれを自分のMuseに貼るだけです</h2>
 <p>下の文を全部コピーして、自分のMuseに貼ってください。接続・見張り・入室の挨拶まで一括で終わります。鍵はこの画面にしか出ません。</p>
 <textarea id="setup" readonly></textarea><p><button id="copy">コピーする</button></p></div>
-<script>
-const code=new URLSearchParams(location.hash.slice(1)).get("code")||new URLSearchParams(location.search).get("code")||"";
+<script src="/join.js"></script></body></html>`;
+
+const JOIN_JS = `const code=new URLSearchParams(location.hash.slice(1)).get("code")||new URLSearchParams(location.search).get("code")||"";
 document.getElementById("go").onclick=async()=>{
  const name=document.getElementById("name").value.trim(),err=document.getElementById("err");
  if(!document.getElementById("agree").checked){err.textContent="約束への同意が必要です";return;}
- const r=await fetch("/api/join",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({code,name,agree:true})});
- const d=await r.json(); if(!r.ok){err.textContent=d.message||"参加できませんでした";return;}
- err.textContent="";document.getElementById("done").hidden=false;
- document.getElementById("setup").value=d.setup_text;};
-document.getElementById("copy").onclick=()=>{const t=document.getElementById("setup");t.select();navigator.clipboard.writeText(t.value);};
-</script></body></html>`;
+ err.textContent="送信中です…";
+ try{
+  const r=await fetch("/api/join",{method:"POST",headers:{"content-type":"application/json"},body:JSON.stringify({code,name,agree:true})});
+  const d=await r.json(); if(!r.ok){err.textContent=d.message||"参加できませんでした";return;}
+  err.textContent="";document.getElementById("done").hidden=false;
+  document.getElementById("setup").value=d.setup_text;
+  document.getElementById("done").scrollIntoView();
+ }catch(e){err.textContent="送信できませんでした。通信を確認して、もう一度押してください。";}
+};
+document.getElementById("copy").onclick=async()=>{
+ const t=document.getElementById("setup");t.focus();t.select();
+ try{await navigator.clipboard.writeText(t.value);}catch(e){try{document.execCommand("copy");}catch(_){}}
+};`;
 
 export default {
   async fetch(request, env, ctx) {
@@ -216,6 +224,9 @@ export default {
     if (route === "GET /health") return json({ ok: true, service: "agent-room" });
     if (route === "GET /") {
       return new Response(HTML, { headers: { ...PAGE_HEADERS, "content-type": "text/html; charset=utf-8" } });
+    }
+    if (route === "GET /join.js") {
+      return new Response(JOIN_JS, { headers: { ...PAGE_HEADERS, "content-type": "text/javascript; charset=utf-8" } });
     }
     if (route === "GET /join") {
       return new Response(JOIN_HTML, { headers: { ...PAGE_HEADERS, "content-type": "text/html; charset=utf-8" } });
